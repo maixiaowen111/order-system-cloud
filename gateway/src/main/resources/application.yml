@@ -1,0 +1,45 @@
+server:
+  port: 9000
+
+spring:
+  application:
+    name: gateway
+  cloud:
+    nacos:
+      discovery:
+        server-addr: localhost:8848
+    gateway:
+      discovery:
+        locator:
+          enabled: true           # 自动从 Nacos 发现服务
+          lower-case-service-id: true
+      routes:
+        # 用户服务
+        - id: user-service
+          uri: lb://user-service
+          predicates:
+            - Path=/api/user/**
+        # 商品服务
+        - id: product-service
+          uri: lb://product-service
+          predicates:
+            - Path=/api/product/**
+        # 购物车服务（在 order-service 里）
+        - id: cart-service
+          uri: lb://order-service
+          predicates:
+            - Path=/api/cart/**
+        # 订单服务
+        - id: order-service
+          uri: lb://order-service
+          predicates:
+            - Path=/api/order/**
+        # 库存服务
+        - id: stock-service
+          uri: lb://stock-service
+          predicates:
+            - Path=/api/stock/**
+
+logging:
+  level:
+    com.example: debug

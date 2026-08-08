@@ -1,0 +1,92 @@
+package com.example.order.service.impl;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.example.common.context.UserContext;
+import com.example.common.exception.BusinessException;
+import com.example.order.dto.AddCartDTO;
+import com.example.order.entity.Cart;
+import com.example.order.feign.ProductFeignClient;
+import com.example.order.mapper.CartMapper;
+import com.example.order.service.CartService;
+import com.example.order.vo.CartVO;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+@Service
+@RequiredArgsConstructor
+public class CartServiceImpl implements CartService {
+
+    private final CartMapper cartMapper;
+    private final ProductFeignClient productFeignClient;
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void add(AddCartDTO dto) {
+        // 通过 Feign 校验商品
+        Map<String, Object> result = productFeignClient.detail(dto.getProductId());
+        Map<String, Object> data = (Map<String, Object>) result.get("data");
+        if (data == null) throw new BusinessException(400, "商品不存在");
+
+        // 已有则合并
+        LambdaQueryWrapper<Cart> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(Cart::getUserId, UserContext.getUserId())
+               .eq(Cart::getProductId, dto.getProductId());
+        Cart exist = cartMapper.selectOne(wrapper);
+        if (exist != null) {
+            exist.setQuantity(exist.getQuantity() + dto.getQuantity());
+            cartMapper.updateById(exist);
+        } else {
+            Cart cart = new Cart();
+            cart.setUserId(UserContext.getUserId());
+            cart.setProductId(dto.getProductId());
+            cart.setQuantity(dto.getQuantity());
+            cartMapper.insert(cart);
+        }
+    }
+
+    @Override
+    public List<CartVO> myCart() {
+        LambdaQueryWrapper<Cart> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(Cart::getUserId, UserContext.getUserId())
+               .orderByDesc(Cart::getCreateTime);
+        List<Cart> list = cartMapper.selectList(wrapper);
+        if (list.isEmpty()) return new ArrayList<>();
+
+        return list.stream().map(cart -> {
+            CartVO vo = new CartVO();
+            vo.setId(cart.getId());
+            vo.setProductId(cart.getProductId());
+            vo.setQuantity(cart.getQuantity());
+
+            // 通过 Feign 获取商品信息
+            Map<String, Object> result = productFeignClient.detail(cart.getProductId());
+            Map<String, Object> data = (Map<String, Object>) result.get("data");
+            if (data != null) {
+                vo.setProductName((String) data.get("name"));
+                vo.setProductPrice(new BigDecimal(data.get("price").toString()));
+                vo.setTotalPrice(vo.getProductPrice().multiply(BigDecimal.valueOf(cart.getQuantity())));
+            }
+            vo.setCreateTime(cart.getCreateTime());
+            return vo;
+        }).toList();
+    }
+
+    @Override
+    public void updateQuantity(Long cartId, Integer quantity) {
+        Cart cart = cartMapper.selectById(cartId);
+        if (cart == null) throw new BusinessException(404, "购物车记录不存在");
+        cart.setQuantity(quantity);
+        cartMapper.updateById(cart);
+    }
+
+    @Override
+    public void remove(Long cartId) {
+        cartMapper.deleteById(cartId);
+    }
+}
