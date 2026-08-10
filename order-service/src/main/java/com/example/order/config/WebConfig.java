@@ -16,6 +16,6 @@ public class WebConfig implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         // 订单 + 购物车全部需要登录
         registry.addInterceptor(loginInterceptor)
-                .addPathPatterns("/api/order/**", "/api/cart/**");
+                .addPathPatterns("/api/order/**", "/api/cart/**", "/api/message/**");
     }
 }

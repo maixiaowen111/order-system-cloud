@@ -2,6 +2,9 @@
 
 [单体版](https://github.com/maixiaowen111/order-system) 的微服务升级版本，展示从单体到分布式的架构演进能力。
 
+> 🏗️ 从单体到微服务再到消息驱动，三步演进：  
+> [单体版](https://github.com/maixiaowen111/order-system) → **微服务版（当前）** → 每一步解决上一步的瓶颈。
+
 ## 为什么拆微服务
 
 | 单体版 | 微服务版 |
@@ -36,6 +39,8 @@ user  product  order   stock
         Nacos :8848  —  服务注册发现
              │
         MySQL + Redis  —  数据存储（学习阶段共享，生产独立）
+             │
+      RocketMQ :9876  —  异步解耦（积分/短信/推送）
 ```
 
 ### 服务间调用关系
@@ -75,6 +80,7 @@ order-system-cloud/
 | 数据库 | MySQL 8.0 InnoDB | 订单、商品、用户 |
 | 缓存 | Redis | 商品缓存、Token 黑名单 |
 | 分布式锁 | Redisson | 库存扣减防超卖 |
+| 消息队列 | RocketMQ | 下单后异步处理积分/短信/推送，削峰解耦 |
 | 认证 | JWT (jjwt 0.12) | 无状态鉴权，跨服务通用 |
 
 ## 核心踩坑记录
@@ -85,20 +91,59 @@ order-system-cloud/
 | 公共模块 Bean 启动报错 | `LoginInterceptor` 构造函数强制需要 `RedisTemplate`，stock-service 没引入 Redis | `@Autowired(required = false)` 让依赖可选 |
 | 子模块启动找不到主类 | 父 POM 的 `spring-boot-maven-plugin` 干扰 | 父 POM 改为 `pluginManagement`，子模块各自声明 |
 
+## MQ 异步消息流程
+
+下单后积分、短信、推送这些非核心操作，同步处理会拖慢接口响应。引入 RocketMQ 解耦：
+
+```
+OrderService.create()
+      │
+      ├── 1. 扣库存、保存订单（核心，同步）
+      │
+      └── 2. 写 t_event_record（WAIT状态，与订单同事务）
+            │
+            └── 3. 发 MQ ──成功──▶ 标记 SUCCESS
+                   │
+                   └── 失败（Broker挂了）──▶ 不更新状态
+                                               │
+                                    定时任务 EventRetryScheduler
+                                    每 5s 扫描 WAIT 记录 → 补发
+                                    超过 maxRetry → 标记 FAIL（死信）
+```
+
+```
+MQ Consumer (OrderEventConsumer)
+      │
+      ├── 积分到账 ──▶ t_message (type=POINTS)
+      ├── 短信通知 ──▶ t_message (type=SMS)
+      └── App推送  ──▶ t_message (type=NOTIFY)
+            │
+        uk_order_type 唯一索引防重复消费
+```
+
+**可靠性保证：**
+- **发送端**：先落库后发送，事务内写 `t_event_record`，发失败定时补发（最大重试 3 次，退避间隔递增）
+- **消费端**：`(order_no, type)` 唯一索引 + `DuplicateKeyException` 捕获，MQ 重投不会重复写消息
+- **死信兜底**：超过重试上限标记 FAIL，人工介入排查
+
 ## 快速启动
 
 ```bash
-# 1. 确保 Nacos + MySQL + Redis 已启动
+# 1. 确保 Nacos + MySQL + Redis + RocketMQ 已启动
 docker start nacos
+# RocketMQ 启动：mqnamesrv & mqbroker -c broker.conf
 
-# 2. 按顺序启动各服务（每个开一个终端）
+# 2. 导入数据库
+# 在 Navicat 中执行 sql/order_db.sql
+
+# 3. 按顺序启动各服务（每个开一个终端）
 mvn spring-boot:run -pl stock-service
 mvn spring-boot:run -pl product-service
 mvn spring-boot:run -pl user-service
 mvn spring-boot:run -pl order-service
 mvn spring-boot:run -pl gateway
 
-# 3. 测试 — 统一走 Gateway 9000
+# 4. 测试 — 统一走 Gateway 9000
 curl -X POST http://localhost:9000/api/user/login \
   -H "Content-Type: application/json" \
   -d '{"username":"zhangsan","password":"123456"}'
@@ -112,6 +157,7 @@ curl -X POST http://localhost:9000/api/user/login \
 | 进程数 | 1 | 5 |
 | 调用方式 | Java 方法调用 | OpenFeign HTTP 调用 |
 | 事务 | 全程 `@Transactional` | 各服务独立事务 |
+| 消息队列 | 无 | RocketMQ 异步处理积分/短信/推送 |
 | 部署 | `java -jar` 一条命令 | 按需独立部署 |
 | 扩容 | 整体扩容 | 哪里瓶颈扩哪里 |
 | 适用场景 | 小团队、低并发 | 多团队、高并发、需要故障隔离 |

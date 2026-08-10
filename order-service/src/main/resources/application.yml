@@ -24,6 +24,11 @@ mybatis-plus:
     db-config:
       id-type: auto
 
+rocketmq:
+  name-server: localhost:9876
+  producer:
+    group: order-producer-group
+
 logging:
   level:
     com.example: debug

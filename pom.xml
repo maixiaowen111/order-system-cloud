@@ -30,6 +30,7 @@
         <mybatis-plus.version>3.5.3.1</mybatis-plus.version>
         <redisson.version>3.17.7</redisson.version>
         <jjwt.version>0.12.3</jjwt.version>
+        <rocketmq.version>2.2.3</rocketmq.version>
     </properties>
 
     <dependencyManagement>
@@ -85,6 +86,12 @@
                 <groupId>io.jsonwebtoken</groupId>
                 <artifactId>jjwt-jackson</artifactId>
                 <version>${jjwt.version}</version>
+            </dependency>
+            <!-- RocketMQ -->
+            <dependency>
+                <groupId>org.apache.rocketmq</groupId>
+                <artifactId>rocketmq-spring-boot-starter</artifactId>
+                <version>${rocketmq.version}</version>
             </dependency>
             <!-- 公共模块 -->
             <dependency>

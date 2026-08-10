@@ -8,14 +8,23 @@ import com.example.order.entity.Order;
 import com.example.order.entity.OrderItem;
 import com.example.order.feign.ProductFeignClient;
 import com.example.order.feign.StockFeignClient;
+import com.example.order.validate.OrderValidateContext;
+import com.example.order.validate.OrderValidateHandler;
+import com.example.order.entity.EventRecord;
 import com.example.order.mapper.CartMapper;
 import com.example.order.entity.Cart;
+import com.example.order.mapper.EventRecordMapper;
 import com.example.order.mapper.OrderItemMapper;
 import com.example.order.mapper.OrderMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.example.order.service.OrderService;
 import com.example.order.vo.OrderVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.messaging.Message;
+import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
@@ -45,6 +54,10 @@ public class OrderServiceImpl implements OrderService {
     private final CartMapper cartMapper;
     private final StockFeignClient stockFeignClient;
     private final ProductFeignClient productFeignClient;
+    private final RocketMQTemplate rocketMQTemplate;
+    private final EventRecordMapper eventRecordMapper;
+    private final ObjectMapper objectMapper;
+    private final OrderValidateHandler orderValidateChain;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -53,8 +66,13 @@ public class OrderServiceImpl implements OrderService {
 
         // 1. 查出购物车
         List<Cart> cartList = cartMapper.selectBatchIds(dto.getCartIds());
-        if (CollectionUtils.isEmpty(cartList)) {
-            throw new BusinessException(400, "购物车记录不存在");
+
+        // 2. 责任链校验
+        OrderValidateContext ctx = new OrderValidateContext();
+        ctx.setCartList(cartList);
+        orderValidateChain.validate(ctx);
+        if (ctx.hasError()) {
+            throw new BusinessException(400, String.join("; ", ctx.getErrors()));
         }
 
         BigDecimal totalAmount = BigDecimal.ZERO;
@@ -119,6 +137,10 @@ public class OrderServiceImpl implements OrderService {
         cartMapper.deleteBatchIds(dto.getCartIds());
 
         log.info("订单创建成功，orderNo={}, totalAmount={}", orderNo, totalAmount);
+
+        // 7. 发 MQ 消息 — 异步处理积分/短信/通知
+        sendOrderEvent(order);
+
         return buildVO(order, orderItems);
     }
 
@@ -179,6 +201,49 @@ public class OrderServiceImpl implements OrderService {
             throw new BusinessException(400, "订单状态不允许此操作，当前：" + order.getStatus());
         }
         return order;
+    }
+
+    /** 发送订单创建事件到 MQ — 先落库再发送，保证不丢 */
+    private void sendOrderEvent(Order order) {
+        // 1. 先落库（和订单同事务，不会丢）
+        EventRecord record = new EventRecord();
+        record.setOrderNo(order.getOrderNo());
+        record.setEventType("ORDER_CREATED");
+        try {
+            Map<String, Object> data = new HashMap<>();
+            data.put("orderNo", order.getOrderNo());
+            data.put("userId", order.getUserId());
+            data.put("totalAmount", order.getTotalAmount());
+            data.put("receiverPhone", order.getReceiverPhone());
+            data.put("receiverName", order.getReceiverName());
+            record.setEventData(objectMapper.writeValueAsString(data));
+        } catch (Exception e) {
+            log.error("事件序列化失败", e);
+            return;
+        }
+        record.setStatus("WAIT");
+        record.setRetryCount(0);
+        record.setMaxRetry(3);
+        record.setNextRetryTime(LocalDateTime.now());
+        eventRecordMapper.insert(record);
+
+        // 2. 尝试发 MQ
+        try {
+            Map<String, Object> payload = objectMapper.readValue(
+                    record.getEventData(), new TypeReference<Map<String, Object>>() {});
+            Message<Map<String, Object>> message = MessageBuilder
+                    .withPayload(payload)
+                    .setHeader("KEYS", order.getOrderNo())
+                    .build();
+            rocketMQTemplate.syncSend("ORDER_TOPIC", message, 3000);
+            // 发送成功 → 标记完成
+            record.setStatus("SUCCESS");
+            eventRecordMapper.updateById(record);
+            log.info("MQ消息发送成功，orderNo={}", order.getOrderNo());
+        } catch (Exception e) {
+            log.error("MQ消息发送失败，orderNo={}, 等待定时补发", order.getOrderNo());
+            // 不更新 status，定时任务会扫描 WAIT 记录重新发送
+        }
     }
 
     private OrderVO buildVO(Order order, List<OrderItem> items) {

@@ -34,6 +34,11 @@ spring:
           uri: lb://order-service
           predicates:
             - Path=/api/order/**
+        # 消息服务（在 order-service 里）
+        - id: message-service
+          uri: lb://order-service
+          predicates:
+            - Path=/api/message/**
         # 库存服务
         - id: stock-service
           uri: lb://stock-service
