@@ -31,6 +31,7 @@
         <redisson.version>3.17.7</redisson.version>
         <jjwt.version>0.12.3</jjwt.version>
         <rocketmq.version>2.2.3</rocketmq.version>
+        <druid.version>1.2.20</druid.version>
     </properties>
 
     <dependencyManagement>
@@ -70,6 +71,12 @@
                 <groupId>org.redisson</groupId>
                 <artifactId>redisson-spring-boot-starter</artifactId>
                 <version>${redisson.version}</version>
+            </dependency>
+            <!-- Druid 连接池（SQL监控 + 慢SQL检测） -->
+            <dependency>
+                <groupId>com.alibaba</groupId>
+                <artifactId>druid-spring-boot-starter</artifactId>
+                <version>${druid.version}</version>
             </dependency>
             <!-- JWT -->
             <dependency>

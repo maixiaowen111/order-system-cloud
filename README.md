@@ -160,6 +160,48 @@ MQ Consumer (OrderEventConsumer)
 - **消费端**：`msgId` 前置检查 + 唯一索引双保险，`DuplicateKeyException` 兜底
 - **死信兜底**：超过重试上限标记 FAIL，人工介入排查
 
+## 性能优化
+
+### SQL 监控体系
+
+| 组件 | 作用 | 访问方式 |
+|------|------|---------|
+| **Druid 连接池** | 替换默认 HikariCP，内置 SQL 监控面板 | `http://localhost:{port}/druid` |
+| **Druid StatFilter** | 统计每条 SQL 执行次数、耗时、并发数 | 面板 → SQL 监控 tab |
+| **Druid WallFilter** | SQL 注入防火墙，拦截危险语句 | 面板 → SQL 防火墙 tab |
+| **SqlCostInterceptor** | MyBatis 插件，超过 1s 打印 WARN 日志 | `logs/order.log` |
+
+**慢 SQL 排查方法论：**
+1. Druid 面板定位 → 哪个 SQL 执行最慢、最频繁
+2. `EXPLAIN` 分析执行计划 → 是否全表扫描（type=ALL）、是否用了索引
+3. 加索引 → 看 `key_len` 和 `rows` 的变化
+4. 还慢 → 看是否返回数据过多（加 LIMIT）、联表过多（拆分查询）
+
+### 索引设计
+
+| 表 | 索引 | 覆盖查询 |
+|------|------|---------|
+| `t_order` | `uk_order_no` + `idx_user_id` + `idx_status` | 按订单号查、按用户查我的订单、按状态筛选 |
+| `t_order_item` | `idx_order_id` + `idx_order_no` + `idx_product_id` | 按订单查详情、按商品反查订单 |
+| `t_product` | `idx_status` | 上架商品列表 |
+| `t_event_record` | `idx_status_next_retry`（复合索引） | 定时补发 `WHERE status='WAIT' AND next_retry_time<=NOW()` |
+| `t_message` | `uk_order_type`（唯一索引） + `idx_user` | 幂等防重 + 用户消息列表 |
+| `t_message_process_record` | `uk_msg_id`（唯一索引） | 消费前置检查 `WHERE msg_id=?` |
+
+### JVM 调优
+
+每个微服务启动时注入 JVM 参数（见 `start-all.sh`）：
+
+| 参数 | 值 | 作用 |
+|------|------|------|
+| `-Xms256m -Xmx512m` | 初始/最大堆 | 避免堆频繁伸缩，减少 Full GC |
+| `-XX:+UseG1GC` | G1 收集器 | 低延迟，适合服务端应用 |
+| `-XX:MaxGCPauseMillis=200` | GC 暂停目标 | 期望单次 GC ≤ 200ms |
+| `-XX:+HeapDumpOnOutOfMemoryError` | OOM 自动 dump | 出问题时保留现场 |
+| `-Xlog:gc*:file=...` | GC 日志 | 事后分析 GC 频率和耗时 |
+
+Gateway 内存配得更小（128m~256m），因为它只做路由转发，没有业务逻辑。
+
 ## 快速启动
 
 ```bash

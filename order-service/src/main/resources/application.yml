@@ -5,10 +5,32 @@ spring:
   application:
     name: order-service
   datasource:
+    type: com.alibaba.druid.pool.DruidDataSource
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://localhost:3306/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: root
     password: 123456
+    druid:
+      initial-size: 5                    # 启动时创建 5 个连接
+      min-idle: 5                        # 最少保持 5 个空闲连接
+      max-active: 20                     # 最多 20 个活跃连接
+      max-wait: 60000                    # 获取连接最大等待 60 秒
+      stat-view-servlet:                 # ★ SQL 监控面板
+        enabled: true
+        url-pattern: /druid/*
+        login-username: admin            # 面板登录账号
+        login-password: admin123
+      web-stat-filter:                   # Web 请求监控
+        enabled: true
+        url-pattern: /*
+        exclusions: '*.js,*.gif,*.jpg,*.png,*.css,*.ico,/druid/*'
+      filter:
+        stat:                            # ★ SQL 统计过滤器
+          enabled: true
+          slow-sql-millis: 1000          # 超过 1 秒 = 慢 SQL
+          log-slow-sql: true             # 打印慢 SQL 日志
+        wall:                            # SQL 防火墙（防注入）
+          enabled: true
   redis:
     host: localhost
     port: 6379
