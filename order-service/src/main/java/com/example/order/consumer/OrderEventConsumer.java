@@ -48,12 +48,18 @@ public class OrderEventConsumer implements RocketMQListener<MessageExt> {
         log.info("[MQ消费] 收到消息，msgId={}, msgId={}", msgId, new String(messageExt.getBody()));
 
         // ========== 防线 1：前置状态检查 ==========
-        // 在业务处理前，先查这条消息是否已经处理成功。
-        // 如果已成功 → 直接返回，从源头避免重复执行业务逻辑。
-        // 这个检查在 DB 事务之外执行，轻量、无副作用。
+        // 两种情况跳过：
+        //   ① SUCCESS  → 已处理完成，直接 ACK
+        //   ② PROCESSING → 另一个消费者正在处理，抛异常让 Broker 重投，
+        //                   下次投递时要么 SUCCESS（别人处理完了）要么没记录（别人回滚了）
         if (processRecordMapper.existsSuccess(msgId)) {
-            log.info("[幂等] msgId={} 已处理过，跳过", msgId);
+            log.info("[幂等] msgId={} 已处理成功，跳过", msgId);
             return;
+        }
+        if (processRecordMapper.existsProcessing(msgId)) {
+            log.warn("[并发] msgId={} 正在被另一个消费者处理，等待重投", msgId);
+            // 必须抛异常 → 不 ACK → Broker 稍后重投 → 重投时再检查状态
+            throw new RuntimeException("消息 " + msgId + " 正在处理中，等待下次投递");
         }
 
         // 解析消息体
@@ -77,9 +83,12 @@ public class OrderEventConsumer implements RocketMQListener<MessageExt> {
         try {
             doProcess(msgId, orderNo, userId, data);
         } catch (DuplicateKeyException e) {
-            // 防线 2 触发：并发消费或重投导致同时插入同一条 msgId
-            // 这是极低概率的并发场景，但必须兜底
-            log.info("[幂等] msgId={} 并发冲突，已由唯一索引拦截", msgId);
+            // 并发场景：两个消费者同时拿到同一条消息，都通过了防线 1，
+            // 但只有一个能成功 INSERT PROCESSING 记录。
+            // 失败的这个必须抛异常 → 不 ACK → Broker 重投，
+            // 重投时防线 1 会检查状态：SUCCESS（另一个成功了）或 PROCESSING（还在处理）
+            log.warn("[并发] msgId={} 唯一索引冲突，另一个消费者已抢占，等待重投", msgId);
+            throw new RuntimeException("并发冲突，msgId=" + msgId + " 已被另一个消费者抢占");
         } catch (Exception e) {
             log.error("[MQ消费] 业务处理异常，msgId={}, orderNo={}", msgId, orderNo, e);
             // 异常会触发 MQ 重投 → 重投时防线 1 检查 status != SUCCESS → 重新处理

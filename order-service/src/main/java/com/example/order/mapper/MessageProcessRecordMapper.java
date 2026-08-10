@@ -14,6 +14,10 @@ public interface MessageProcessRecordMapper extends BaseMapper<MessageProcessRec
     @Select("SELECT COUNT(1) > 0 FROM t_message_process_record WHERE msg_id = #{msgId} AND status = 'SUCCESS'")
     boolean existsSuccess(@Param("msgId") String msgId);
 
+    /** 前置检查：消息是否正在被另一个消费者处理 */
+    @Select("SELECT COUNT(1) > 0 FROM t_message_process_record WHERE msg_id = #{msgId} AND status = 'PROCESSING'")
+    boolean existsProcessing(@Param("msgId") String msgId);
+
     /** 更新处理状态 */
     @Update("UPDATE t_message_process_record SET status = #{status}, error_msg = #{errorMsg} WHERE msg_id = #{msgId}")
     int updateStatus(@Param("msgId") String msgId,
