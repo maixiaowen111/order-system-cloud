@@ -66,8 +66,25 @@ order-system-cloud/
 │   ├── feign/              OpenFeign 远程调用接口
 │   └── config/
 │       └── FeignConfig.java  Feign 请求拦截器（传递 JWT Token 到下游）
-└── stock-service/          库存服务（扣减、恢复、Redisson 分布式锁）
+│   ├── consumer/           RocketMQ 消费者
+│   ├── scheduler/           定时任务（MQ补发 + ACK兜底）
+│   └── validate/            下单责任链校验
+├── stock-service/           库存服务（扣减、恢复、Redisson 分布式锁）
+└── sql/                     DDL 建表脚本（8 张表）
 ```
+
+## 核心数据库表（8 张）
+
+| 表名 | 用途 | MQ 相关 |
+|------|------|---------|
+| `t_user` | 用户信息（BCrypt 加密） | |
+| `t_product` | 商品信息（Redis 缓存） | |
+| `t_cart` | 购物车 | |
+| `t_order` | 订单主表 | |
+| `t_order_item` | 订单详情（快照） | |
+| `t_event_record` | **生产者**本地事件表，保证消息不丢 | ✅ 先落库后发送，事务内写入 |
+| `t_message` | **消费者**业务结果表，展示给用户 | ✅ 积分/短信/推送记录 |
+| `t_message_process_record` | **消费者**处理标记表，防重复消费 | ✅ msg_id 唯一索引，前置检查 |
 
 ## 技术栈
 
@@ -114,16 +131,33 @@ OrderService.create()
 ```
 MQ Consumer (OrderEventConsumer)
       │
-      ├── 积分到账 ──▶ t_message (type=POINTS)
-      ├── 短信通知 ──▶ t_message (type=SMS)
-      └── App推送  ──▶ t_message (type=NOTIFY)
-            │
-        uk_order_type 唯一索引防重复消费
+      ├── 拿到 RocketMQ 消息 ID（msgId）
+      │
+      ├── ★ 防线1：前置检查 t_message_process_record
+      │     └── msgId 已标记 SUCCESS？→ 直接跳过，不执行业务
+      │
+      ├── ★ 防线2：DB 事务内处理
+      │     ├── INSERT t_message_process_record (PROCESSING, uk_msg_id 唯一索引)
+      │     ├── 积分到账 ──▶ t_message (type=POINTS)
+      │     ├── 短信通知 ──▶ t_message (type=SMS)
+      │     └── App推送  ──▶ t_message (type=NOTIFY)
+      │     └── UPDATE t_message_process_record → SUCCESS
+      │
+      └── ★ 兜底：MessageAckScheduler
+            └── 每 30s 扫描 PROCESSING 超 5 分钟的记录 → 告警人工介入
 ```
+
+**三条防线保证消息不丢不重：**
+
+| 防线 | 位置 | 机制 | 解决的问题 |
+|------|------|------|-----------|
+| 第一道 | `onMessage()` 入口 | 前置查询 `process_record` → 已处理直接跳过 | MQ 重投时避免重复执行业务（主动防御） |
+| 第二道 | `doProcess()` 事务内 | DB 唯一索引 `uk_msg_id` → 并发/重投只能插入一条 | 并发消费或极端重投场景（被动保险） |
+| 第三道 | `MessageAckScheduler` 定时扫描 | 扫描 PROCESSING 超过 5 分钟的记录并告警 | 业务成功但状态卡住的异常情况（监控兜底） |
 
 **可靠性保证：**
 - **发送端**：先落库后发送，事务内写 `t_event_record`，发失败定时补发（最大重试 3 次，退避间隔递增）
-- **消费端**：`(order_no, type)` 唯一索引 + `DuplicateKeyException` 捕获，MQ 重投不会重复写消息
+- **消费端**：`msgId` 前置检查 + 唯一索引双保险，`DuplicateKeyException` 兜底
 - **死信兜底**：超过重试上限标记 FAIL，人工介入排查
 
 ## 快速启动

@@ -147,4 +147,20 @@ CREATE TABLE `t_message`  (
   INDEX `idx_user`(`user_id` ASC, `create_time` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 4 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '用户消息表（MQ消费结果）' ROW_FORMAT = Dynamic;
 
+-- ----------------------------
+-- Table structure for t_message_process_record  —  消息处理记录表（消费端幂等标记）
+-- ----------------------------
+DROP TABLE IF EXISTS `t_message_process_record`;
+CREATE TABLE `t_message_process_record`  (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `msg_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT 'RocketMQ消息ID（全局唯一）',
+  `order_no` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '关联订单号',
+  `status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'PROCESSING' COMMENT 'PROCESSING-处理中 SUCCESS-成功 FAIL-失败',
+  `error_msg` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '失败原因',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_msg_id`(`msg_id` ASC) USING BTREE,
+  INDEX `idx_order_no`(`order_no` ASC) USING BTREE
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '消息处理记录表（消费端幂等标记）' ROW_FORMAT = Dynamic;
+
 SET FOREIGN_KEY_CHECKS = 1;
