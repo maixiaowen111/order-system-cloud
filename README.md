@@ -98,6 +98,7 @@ order-system-cloud/
 | 缓存 | Redis | 商品缓存、Token 黑名单 |
 | 分布式锁 | Redisson | 库存扣减防超卖 |
 | 消息队列 | RocketMQ | 下单后异步处理积分/短信/推送，削峰解耦 |
+| 监控 | Prometheus + Micrometer | JVM 指标采集，对接 Grafana 可视化 |
 | 认证 | JWT (jjwt 0.12) | 无状态鉴权，跨服务通用 |
 
 ## 核心踩坑记录
@@ -201,6 +202,23 @@ MQ Consumer (OrderEventConsumer)
 | `-Xlog:gc*:file=...` | GC 日志 | 事后分析 GC 频率和耗时 |
 
 Gateway 内存配得更小（128m~256m），因为它只做路由转发，没有业务逻辑。
+
+### JVM 监控体系
+
+| 层级 | 工具 | 作用 |
+|------|------|------|
+| 指标暴露 | Actuator + Micrometer | 每个服务暴露 `/actuator/prometheus` 端点 |
+| 指标采集 | Prometheus | 定时拉取各服务指标，时序存储 |
+| 可视化 | Grafana | 导入 JVM 监控模板（ID: 4701），GC 曲线、堆内存、线程数一屏展示 |
+| 在线诊断 | Arthas | 不停服排查：`dashboard`（实时面板）、`thread`（线程）、`heapdump`（堆快照） |
+
+```bash
+# 验证 Prometheus 端点
+curl http://localhost:8083/actuator/prometheus
+
+# Arthas 在线诊断（选进程号后回车）
+java -jar arthas-boot.jar
+```
 
 ## 快速启动
 
