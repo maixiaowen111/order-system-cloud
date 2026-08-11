@@ -189,7 +189,7 @@ MQ Consumer (OrderEventConsumer)
 | `t_message` | `uk_order_type`（唯一索引） + `idx_user` | 幂等防重 + 用户消息列表 |
 | `t_message_process_record` | `uk_msg_id`（唯一索引） | 消费前置检查 `WHERE msg_id=?` |
 
-### JVM 调优
+### JVM 调优参数
 
 每个微服务启动时注入 JVM 参数（见 `start-all.sh`）：
 
@@ -203,22 +203,78 @@ MQ Consumer (OrderEventConsumer)
 
 Gateway 内存配得更小（128m~256m），因为它只做路由转发，没有业务逻辑。
 
-### JVM 监控体系
+### JVM 诊断工具链
+
+**三层体系：事前监控 → 事后分析 → 在线诊断**
+
+```
+Prometheus + Grafana     →  事前预警（GC 曲线异常、堆内存持续上涨）
+jstat / jmap / jstack    →  事后分析（内存 dump、线程 dump、GC 统计）
+Arthas                   →  在线诊断（不停服，直接看运行时状态）
+```
+
+#### 第一层：JDK 自带命令行（免费、不依赖任何组件）
+
+| 工具 | 命令示例 | 看什么 | 场景 |
+|------|---------|--------|------|
+| `jstat` | `jstat -gc <pid> 1000` | GC 次数/耗时、各内存区域用量 | GC 是否频繁、内存是否泄漏 |
+| `jmap` | `jmap -histo <pid> \| head -20` | 堆中对象数量和大小排行 | 哪个类的实例暴增 |
+| `jmap` | `jmap -dump:live,file=xxx.hprof <pid>` | 堆完整快照 | OOM 后离线分析（MAT/JProfiler） |
+| `jstack` | `jstack <pid>` | 所有线程堆栈 | 死锁、线程卡住、线程数异常 |
+| `jcmd` | `jcmd <pid> GC.run` | 强制 GC | 测试时手动触发 |
+
+> 练习文件 `JmapDemo.java` 在项目根目录，专门用来练手这些命令。
+
+#### 第二层：Arthas 在线诊断（不停服，实时观测）
+
+**Arthas 比 JDK 自带工具强在哪**：`jstack` 能看线程，但 Arthas 能看出 CPU 最高的线程是哪个（`thread -n 3`）；jmap 能 dump 堆，但 Arthas 能直接执行 Java 表达式（`ognl`）、反编译运行时代码（`jad`）、在线观测方法调用（`watch`/`trace`）。
+
+```bash
+# 连接
+java -jar arthas-boot.jar   # 选进程号 → 进入交互控制台
+```
+
+**核心命令速查：**
+
+| 命令 | 干什么 | 什么时候用 | 输出看什么 |
+|------|--------|-----------|-----------|
+| `dashboard` | 实时面板（线程+内存+GC） | 上来先跑一次，整体摸底 | `%CPU` 列、`usage` 百分比 |
+| `thread -n 3` | CPU 最高的 3 个线程 | CPU 飙高 | 线程名 + 调用栈，定位代码 |
+| `thread -b` | 死锁检测 | 程序卡住不动 | 如果输出线程信息 = 有死锁 |
+| `jad 类名` | 反编译运行时类 | 确认线上跑的是哪个版本 | 完整 Java 源码 |
+| `watch 类名 方法名 '{params, returnObj}' -x 2 -n 5` | 观察方法入参/出参 | 想知道"这方法收到了什么、返回了什么" | `cost`（耗时）、`params`（入参）、`returnObj`（返回值）、`location`（AtExit 正常 / AtExceptionExit 异常） |
+| `trace 类名 方法名 -n 5` | 追踪方法内部调用链耗时 | 接口慢，找哪一步慢 | 树形结构，每个子调用显示耗时和占比 `%` |
+| `tt -t 类名 方法名 -n 10` | 录制方法调用（可回放） | 偶发 bug，不可重现 | `INDEX` → 用 `tt -i INDEX -w '{params}'` 回放那次调用 |
+| `ognl '表达式'` | 在线执行 Java 表达式 | 临时计算、调静态方法 | 表达式返回值 |
+| `vmtool --action forceGc` | 强制 GC | GC 排查时手动触发 | 无输出 = 成功 |
+| `logger --name ROOT --level DEBUG` | 动态改日志级别 | 线上临时开 DEBUG 看详情 | 无输出 = 成功 |
+| `reset` | 撤销所有增强 | 排查完恢复现场（退出 Arthas 前必做） | — |
+
+**典型排查流程：**
+```
+1. dashboard                → 先看整体：CPU 高？GC 频繁？
+2. thread -n 3              → CPU 高 → 定位线程 → 看调用栈 → 定位代码
+3. trace 类名 方法名         → 接口慢 → 看哪个子调用耗时占比高
+4. watch 类名 方法名          → 看入参/返回值/异常
+5. tt -t 类名 方法名          → 偶发问题 → 录制 → 回放 → 找到触发条件
+6. jad 类名                  → 确认线上代码版本
+7. reset && stop             → 清理退出
+```
+
+#### 第三层：Prometheus + Grafana 监控看板
 
 | 层级 | 工具 | 作用 |
 |------|------|------|
 | 指标暴露 | Actuator + Micrometer | 每个服务暴露 `/actuator/prometheus` 端点 |
 | 指标采集 | Prometheus | 定时拉取各服务指标，时序存储 |
 | 可视化 | Grafana | 导入 JVM 监控模板（ID: 4701），GC 曲线、堆内存、线程数一屏展示 |
-| 在线诊断 | Arthas | 不停服排查：`dashboard`（实时面板）、`thread`（线程）、`heapdump`（堆快照） |
 
 ```bash
 # 验证 Prometheus 端点
 curl http://localhost:8083/actuator/prometheus
-
-# Arthas 在线诊断（选进程号后回车）
-java -jar arthas-boot.jar
 ```
+
+**三层配合使用**：Grafana 看到堆内存持续上涨 → `jmap -histo` 看哪个对象多 → Arthas `watch` 观测对应方法 → 定位代码修复。
 
 ## 快速启动
 
