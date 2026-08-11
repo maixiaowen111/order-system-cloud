@@ -46,6 +46,16 @@ mybatis-plus:
     db-config:
       id-type: auto
 
+# Prometheus 监控端点
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
 logging:
   level:
     com.example: debug

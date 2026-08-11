@@ -2,6 +2,7 @@ target/
 .idea/
 *.iml
 *.log
+*.class
 logs/
 .DS_Store
 Thumbs.db

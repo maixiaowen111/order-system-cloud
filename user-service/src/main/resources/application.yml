@@ -47,6 +47,16 @@ mybatis-plus:
       id-type: auto
       logic-delete-field: deleted
 
+# Prometheus 监控端点
+management:
+  endpoints:
+    web:
+      exposure:
+        include: prometheus,health
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
 logging:
   level:
     com.example: debug
