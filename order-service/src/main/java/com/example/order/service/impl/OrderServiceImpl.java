@@ -1,5 +1,6 @@
 package com.example.order.service.impl;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.example.common.context.UserContext;
 import com.example.common.exception.BusinessException;
@@ -145,6 +146,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @DS("slave")
     public OrderVO detail(Long id) {
         Order order = orderMapper.selectById(id);
         if (order == null) throw new BusinessException(404, "订单不存在");
@@ -154,6 +156,7 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    @DS("slave")
     public List<OrderVO> myOrders() {
         LambdaQueryWrapper<Order> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(Order::getUserId, UserContext.getUserId())

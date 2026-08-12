@@ -4,33 +4,54 @@ server:
 spring:
   application:
     name: order-service
+  # ===================== Dynamic-Datasource 读写分离 =====================
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
-    driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://localhost:3306/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
-    password: 123456
     druid:
-      initial-size: 5                    # 启动时创建 5 个连接
-      min-idle: 5                        # 最少保持 5 个空闲连接
-      max-active: 20                     # 最多 20 个活跃连接
-      max-wait: 60000                    # 获取连接最大等待 60 秒
-      stat-view-servlet:                 # ★ SQL 监控面板
+      stat-view-servlet:
         enabled: true
         url-pattern: /druid/*
-        login-username: admin            # 面板登录账号
+        login-username: admin
         login-password: admin123
-      web-stat-filter:                   # Web 请求监控
+      web-stat-filter:
         enabled: true
         url-pattern: /*
         exclusions: '*.js,*.gif,*.jpg,*.png,*.css,*.ico,/druid/*'
       filter:
-        stat:                            # ★ SQL 统计过滤器
+        stat:
           enabled: true
-          slow-sql-millis: 1000          # 超过 1 秒 = 慢 SQL
-          log-slow-sql: true             # 打印慢 SQL 日志
-        wall:                            # SQL 防火墙（防注入）
+          slow-sql-millis: 1000
+          log-slow-sql: true
+        wall:
           enabled: true
+    dynamic:
+      primary: master                      # 默认走主库（安全：写操作绝不能丢）
+      strict: false                         # 非严格模式：找不到数据源时回退到 primary
+      datasource:
+        # ---------- 主库：写 ----------
+        master:
+          driver-class-name: com.mysql.cj.jdbc.Driver
+          url: jdbc:mysql://localhost:3306/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+          username: root
+          password: 123456
+          type: com.alibaba.druid.pool.DruidDataSource
+          druid:
+            initial-size: 5
+            min-idle: 5
+            max-active: 10
+            max-wait: 60000
+        # ---------- 从库：读 ----------
+        slave:
+          driver-class-name: com.mysql.cj.jdbc.Driver
+          url: jdbc:mysql://localhost:3307/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+          username: root
+          password: 123456
+          type: com.alibaba.druid.pool.DruidDataSource
+          druid:
+            initial-size: 5
+            min-idle: 5
+            max-active: 10
+            max-wait: 60000
   redis:
     host: localhost
     port: 6379
@@ -51,7 +72,6 @@ rocketmq:
   producer:
     group: order-producer-group
 
-# Prometheus 监控端点
 management:
   endpoints:
     web:

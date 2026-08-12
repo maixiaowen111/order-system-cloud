@@ -1,28 +1,54 @@
 # ============================================================================
-# docker-compose.yml — 一键启动开发环境
+# docker-compose.yml — 一键启动开发环境（含 MySQL 主从复制）
 # 用法：
-#   docker-compose up -d      # 启动所有容器（后台运行）
-#   docker-compose down       # 停止并删除所有容器
-#   docker-compose ps         # 查看当前状态
+#   docker-compose up -d      # 启动所有容器
+#   docker-compose down       # 停止并删除
+#   docker-compose ps         # 查看状态
 # ============================================================================
 
 services:
-  # ========================== MySQL 8.0 ==========================
-  mysql:
+  # ======================= MySQL 主库（写） =======================
+  mysql-master:
     image: mysql:8.0.29
-    container_name: mysql
+    container_name: mysql-master
     ports:
       - "3306:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: 123456          # root 密码，和 application.yml 一致
-      MYSQL_DATABASE: order_db              # 首次启动自动建库
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: order_db
     volumes:
-      - mysql_data:/var/lib/mysql           # ★ 数据持久化：删容器数据不丢
-      - ./sql:/docker-entrypoint-initdb.d   # ★ 首次启动自动执行建表 SQL
+      - mysql_master_data:/var/lib/mysql
+      - ./sql:/docker-entrypoint-initdb.d        # 建表脚本
+      - ./docker/mysql/master/my.cnf:/etc/mysql/conf.d/my.cnf
     command:
+      - --server-id=1                           # ★ 主库 ID
+      - --log-bin=mysql-bin                     # ★ 开启 binlog
+      - --binlog-format=ROW
       - --default-authentication-plugin=mysql_native_password
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_0900_ai_ci
+
+  # ======================= MySQL 从库（读） =======================
+  mysql-slave:
+    image: mysql:8.0.29
+    container_name: mysql-slave
+    ports:
+      - "3307:3306"                              # 宿主机 3307 → 容器 3306
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: order_db
+    volumes:
+      - mysql_slave_data:/var/lib/mysql
+      - ./sql:/docker-entrypoint-initdb.d        # 同样建表，保证初始一致
+      - ./docker/mysql/slave/my.cnf:/etc/mysql/conf.d/my.cnf
+    command:
+      - --server-id=2                           # ★ 从库 ID，必须和主库不同
+      - --read-only=1                           # 从库只读
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    depends_on:
+      - mysql-master
 
   # ========================== Redis 7 ==========================
   redis:
@@ -31,17 +57,17 @@ services:
     ports:
       - "6379:6379"
     volumes:
-      - redis_data:/data                    # ★ 持久化：RDB/AOF 文件不丢
+      - redis_data:/data
 
   # ========================== Nacos 注册中心 ==========================
   nacos:
     image: nacos/nacos-server:v2.2.3
     container_name: nacos
     ports:
-      - "8848:8848"                         # HTTP 管理界面
-      - "9848:9848"                         # gRPC（服务注册用）
+      - "8848:8848"
+      - "9848:9848"
     environment:
-      MODE: standalone                      # 单机模式
+      MODE: standalone
 
   # ========================== RocketMQ NameServer ==========================
   rmq-namesrv:
@@ -59,12 +85,12 @@ services:
       - "10909:10909"
       - "10911:10911"
     environment:
-      NAMESRV_ADDR: rmq-namesrv:9876        # Broker 去哪找 NameServer
+      NAMESRV_ADDR: rmq-namesrv:9876
     command: sh mqbroker -n rmq-namesrv:9876
     depends_on:
       - rmq-namesrv
 
-# ========================== 数据卷 ==========================
 volumes:
-  mysql_data:
+  mysql_master_data:
+  mysql_slave_data:
   redis_data:
