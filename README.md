@@ -279,25 +279,42 @@ curl http://localhost:8083/actuator/prometheus
 ## 快速启动
 
 ```bash
-# 1. 确保 Nacos + MySQL + Redis + RocketMQ 已启动
-docker start nacos
-# RocketMQ 启动：mqnamesrv & mqbroker -c broker.conf
+# 1. 一键启动基础环境（MySQL、Redis、Nacos、RocketMQ）
+docker-compose up -d
+# ★ MySQL 首次启动会自动执行 sql/order_db.sql 建表
+# ★ 数据卷持久化，删容器不丢数据
 
-# 2. 导入数据库
-# 在 Navicat 中执行 sql/order_db.sql
-
-# 3. 按顺序启动各服务（每个开一个终端）
+# 2. 按顺序启动各服务（每个开一个终端）
 mvn spring-boot:run -pl stock-service
 mvn spring-boot:run -pl product-service
 mvn spring-boot:run -pl user-service
 mvn spring-boot:run -pl order-service
 mvn spring-boot:run -pl gateway
 
-# 4. 测试 — 统一走 Gateway 9000
+# 3. 测试 — 统一走 Gateway 9000
 curl -X POST http://localhost:9000/api/user/login \
   -H "Content-Type: application/json" \
   -d '{"username":"zhangsan","password":"123456"}'
+
+# 4. 停止环境
+docker-compose down
 ```
+
+### Docker Compose 设计（`docker-compose.yml`）
+
+| 容器 | 镜像 | 端口 | 要点 |
+|------|------|------|------|
+| MySQL | `mysql:8.0.29` | 3306 | Volume 持久化 + initdb 自动建表 |
+| Redis | `redis:7` | 6379 | Volume 持久化 RDB/AOF |
+| Nacos | `nacos/nacos-server:v2.2.3` | 8848, 9848 | standalone 模式 |
+| RocketMQ NameServer | `apache/rocketmq:5.1.0` | 9876 | 路由注册中心 |
+| RocketMQ Broker | `apache/rocketmq:5.1.0` | 10909, 10911 | depends_on 保证顺序 |
+
+**设计要点（面试可说的）：**
+- `depends_on` 控制启动顺序，但不保证服务就绪（微服务自带重连机制）
+- `mysql_data` / `redis_data` 命名卷：容器删除数据不丢失
+- MySQL `docker-entrypoint-initdb.d` 机制：首次启动自动执行 SQL，后续启动跳过（幂等）
+- MySQL 容器和本地 MySQL 不能同时占用 3306 端口
 
 ## 对比单体版
 

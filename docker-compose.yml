@@ -1,0 +1,70 @@
+# ============================================================================
+# docker-compose.yml — 一键启动开发环境
+# 用法：
+#   docker-compose up -d      # 启动所有容器（后台运行）
+#   docker-compose down       # 停止并删除所有容器
+#   docker-compose ps         # 查看当前状态
+# ============================================================================
+
+services:
+  # ========================== MySQL 8.0 ==========================
+  mysql:
+    image: mysql:8.0.29
+    container_name: mysql
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456          # root 密码，和 application.yml 一致
+      MYSQL_DATABASE: order_db              # 首次启动自动建库
+    volumes:
+      - mysql_data:/var/lib/mysql           # ★ 数据持久化：删容器数据不丢
+      - ./sql:/docker-entrypoint-initdb.d   # ★ 首次启动自动执行建表 SQL
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+
+  # ========================== Redis 7 ==========================
+  redis:
+    image: redis:7
+    container_name: redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data                    # ★ 持久化：RDB/AOF 文件不丢
+
+  # ========================== Nacos 注册中心 ==========================
+  nacos:
+    image: nacos/nacos-server:v2.2.3
+    container_name: nacos
+    ports:
+      - "8848:8848"                         # HTTP 管理界面
+      - "9848:9848"                         # gRPC（服务注册用）
+    environment:
+      MODE: standalone                      # 单机模式
+
+  # ========================== RocketMQ NameServer ==========================
+  rmq-namesrv:
+    image: apache/rocketmq:5.1.0
+    container_name: rmq-namesrv
+    ports:
+      - "9876:9876"
+    command: sh mqnamesrv
+
+  # ========================== RocketMQ Broker ==========================
+  rmq-broker:
+    image: apache/rocketmq:5.1.0
+    container_name: rmq-broker
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+    environment:
+      NAMESRV_ADDR: rmq-namesrv:9876        # Broker 去哪找 NameServer
+    command: sh mqbroker -n rmq-namesrv:9876
+    depends_on:
+      - rmq-namesrv
+
+# ========================== 数据卷 ==========================
+volumes:
+  mysql_data:
+  redis_data:
