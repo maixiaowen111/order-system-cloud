@@ -178,6 +178,38 @@ MQ Consumer (OrderEventConsumer)
 3. 加索引 → 看 `key_len` 和 `rows` 的变化
 4. 还慢 → 看是否返回数据过多（加 LIMIT）、联表过多（拆分查询）
 
+#### 实战案例：t_event_record 慢 SQL 排查（10000 行数据复现）
+
+**背景**：Druid 面板发现 `t_event_record` 查询执行次数最多（定时任务每 5s 扫一次），排查其执行计划。
+
+**问题**：删除联合索引 `idx_status_next_retry` 后，WHERE 条件两列无索引可用，MySQL 被迫全表扫描。
+
+**排查过程：**
+
+```sql
+-- EXPLAIN 分析（无索引）
+EXPLAIN SELECT ... FROM t_event_record WHERE status='WAIT' AND next_retry_time<=NOW() LIMIT 20;
+```
+
+| 指标 | 无索引（优化前） | 有索引（优化后） |
+|------|----------------|----------------|
+| **type** | `ALL` — 全表扫描 🔴 | `range` — 索引范围扫描 ✅ |
+| **key** | `NULL` — 无可用索引 🔴 | `idx_status_next_retry` ✅ |
+| **rows** | **9873** — 几乎全表 | **3171** — 仅扫描匹配行 |
+| **Extra** | `Using where` — 硬查 🔴 | `Using index condition` — ICP 优化 ✅ |
+
+**解决**：
+```sql
+CREATE INDEX idx_status_next_retry ON t_event_record(status, next_retry_time);
+```
+
+**效果**：type 从 `ALL` 变成 `range`，扫描行数减少 **67%**。线上几十万行时差距是指数级的：几万行 vs 几十万行全表扫。
+
+**学到什么**：
+- EXPLAIN 的 `type=ALL` 是性能杀手，出现必须处理
+- 复合索引的列顺序要匹配 WHERE 条件：等值在前（`status='WAIT'`），范围在后（`next_retry_time<=NOW()`）
+- 10000 行差距 3 倍，100000 行差距可能是 30 倍——全表扫描是线性增长的
+
 ### 索引设计
 
 | 表 | 索引 | 覆盖查询 |
