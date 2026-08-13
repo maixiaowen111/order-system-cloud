@@ -95,6 +95,7 @@ order-system-cloud/
 | 网关 | SpringCloud Gateway | 统一入口、路由转发 |
 | 远程调用 | OpenFeign + LoadBalancer | 声明式 HTTP + 客户端负载 |
 | 数据库 | MySQL 8.0 InnoDB | 订单、商品、用户 |
+| 读写分离 | Dynamic-Datasource + MySQL 主从复制 | 读走从库、写走主库，降低主库读压力 |
 | 缓存 | Redis | 商品缓存、Token 黑名单 |
 | 分布式锁 | Redisson | 库存扣减防超卖 |
 | 消息队列 | RocketMQ | 下单后异步处理积分/短信/推送，削峰解耦 |
@@ -108,6 +109,8 @@ order-system-cloud/
 | Feign 调用返回 401 | order→stock 的 HTTP 请求没带 Token，stock 拦截器拦截 | `RequestInterceptor` 自动复制当前请求的 Authorization Header |
 | 公共模块 Bean 启动报错 | `LoginInterceptor` 构造函数强制需要 `RedisTemplate`，stock-service 没引入 Redis | `@Autowired(required = false)` 让依赖可选 |
 | 子模块启动找不到主类 | 父 POM 的 `spring-boot-maven-plugin` 干扰 | 父 POM 改为 `pluginManagement`，子模块各自声明 |
+| 主从复制静默失效，从库查不到数据 | 只配了 `server-id`/`log-bin` 等静态参数，没执行 `CHANGE MASTER` 建立连接，且**不报错** | 补 `init-replication.sh`：主库建复制账号 + 从库 `CHANGE MASTER`/`START SLAVE`，并端到端验证（主库写→从库查） |
+| `docker-compose up` 报 `Only one usage of each socket address` | 本机 MySQL80 服务开机自启占着 3306，和 docker 的 mysql-master 映射冲突 | 停本机服务 `net stop MySQL80` + 改手动启动 `sc.exe config MySQL80 start= demand`（PowerShell 里 `sc` 是 `Set-Content` 别名，必须写 `sc.exe` 或 `Set-Service -Name MySQL80 -StartupType Manual`） |
 
 ## MQ 异步消息流程
 
@@ -160,6 +163,174 @@ MQ Consumer (OrderEventConsumer)
 - **发送端**：先落库后发送，事务内写 `t_event_record`，发失败定时补发（最大重试 3 次，退避间隔递增）
 - **消费端**：`msgId` 前置检查 + 唯一索引双保险，`DuplicateKeyException` 兜底
 - **死信兜底**：超过重试上限标记 FAIL，人工介入排查
+
+## 数据库读写分离
+
+> 一句话：**写走主库，读走从库**。主库专注写，从库分摊读。
+> 本质是一笔交易 —— 用「一致性 + 复杂度」换「读性能」，读多写少时才划算。
+
+### 为什么用
+
+订单系统的典型读写特征：**下单是低频，查订单 / 查购物车 / 查消息是高频**（读 >> 写）。单库时读请求和写请求抢同一台 MySQL 的连接和 CPU，读 QPS 一高，写也会被拖慢。把读流量导到从库，主库专注写，是性价比最高的减压手段。
+
+### 三层结构（缺一不可）
+
+```
+第3层  路由规则：这条 SQL 走主还是从？    @DS 注解
+第2层  数据源管理：应用同时连主库+从库     Dynamic-Datasource
+第1层  主从复制：主库数据自动同步到从库     MySQL binlog
+```
+
+第1层是地基（数据要能同步），第2层是容器（应用要能连两个库），第3层是开关（决定走哪个库）。
+
+### 第1层：MySQL 主从复制（docker-compose.yml）
+
+| 配置 | 主库 master | 从库 slave |
+|------|------------|-----------|
+| 端口 | 3306 | 3307 |
+| server-id | 1 | 2（必须不同） |
+| 关键参数 | `log-bin=mysql-bin`（开 binlog） | `relay-log` + `read_only=1`（只读） |
+| binlog 格式 | `ROW`（记录每行变更，最安全） | — |
+
+原理靠三个线程接力：主库 `Dump 线程` 推 binlog → 从库 `IO 线程` 收下存成 relay log → 从库 `SQL 线程` 逐条重放。
+
+> ⚠️ **注意**：docker-compose 只负责把两个 MySQL 起起来、各自配好参数，但"从库连主库"这步（`CHANGE MASTER TO`）是**运行时动作**，不会自动完成。已封装为 `init-replication.sh`，直接 `bash init-replication.sh` 即可（幂等可重复执行）。
+
+**脚本等价的操作（面试要能讲清这几步）：**
+
+```sql
+-- ① 主库：创建复制账号 + 记下 binlog 位置
+CREATE USER 'repl'@'%' IDENTIFIED BY 'repl123';
+GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
+FLUSH PRIVILEGES;
+SHOW MASTER STATUS;   -- 记下 File（如 mysql-bin.000003）和 Position
+
+-- ② 从库：指向主库并启动复制
+CHANGE MASTER TO
+  MASTER_HOST='mysql-master', MASTER_PORT=3306,
+  MASTER_USER='repl', MASTER_PASSWORD='repl123',
+  MASTER_LOG_FILE='mysql-bin.000003',   -- 填①记下的 File
+  MASTER_LOG_POS=157;                   -- 填①记下的 Position
+START SLAVE;
+
+-- ③ 验证：两个 Yes 即成功
+SHOW SLAVE STATUS\G   -- Slave_IO_Running=Yes 且 Slave_SQL_Running=Yes
+```
+
+### 第2层：多数据源（application.yml）
+
+`order-service` 引入 `dynamic-datasource-spring-boot-starter`（MyBatis-Plus 同作者 baomidou 团队出品），配置两个数据源：
+
+```yaml
+spring:
+  datasource:
+    dynamic:
+      primary: master        # 默认走主库（写操作绝不能丢）
+      strict: false          # 找不到数据源时回退 primary
+      datasource:
+        master:              # 写库
+          url: jdbc:mysql://localhost:3306/order_db
+        slave:               # 读库
+          url: jdbc:mysql://localhost:3307/order_db
+```
+
+### 技术选型：为什么 Dynamic-Datasource 而不是 ShardingSphere
+
+读写分离有几套方案，选型看**需求匹配度**，不是越重越好：
+
+| 维度 | Dynamic-Datasource（选了） | ShardingSphere-JDBC（没选） |
+|------|--------------------------|---------------------------|
+| 定位 | 纯读写分离 + 多数据源切换 | 分库分表 + 读写分离 + 治理全家桶 |
+| 体量 | 一个 starter，配置 3 行 | 重，概念多（分片键 / 分片算法 / 路由） |
+| 适合 | 只需要读写分离 | 需要分库分表 / SQL 改写 / 数据治理 |
+| 代价 | 几乎为零 | 学习成本高，大量功能用不上 |
+
+**本项目为什么选轻的**：当前单表数据量还没到需要分库分表的量级，核心诉求只有"读走从、写走主"。Dynamic-Datasource 一个 starter + `@DS` 注解就覆盖了；引入 ShardingSphere 等于为用不上的分片功能买单，徒增复杂度。
+
+**演进思路**：将来单表数据量突破分片阈值时，再升级到 ShardingSphere-JDBC（它本身也支持读写分离），属于"先轻后重"而非一步到位。
+
+> 面试话术：「选型看需求匹配。我当前只需要读写分离，Dynamic-Datasource 轻量够用；ShardingSphere 的重心在分库分表，功能我用不上，引入反而增加维护成本。等单表数据量上来了再平滑升级，这是"先轻后重"的思路。」
+
+### 第3层：@DS 路由（代码）
+
+`@DS("slave")` 只加在**纯读**方法上；写方法、以及"先读后写"的方法**不加注解**（默认走 primary=master）。
+
+| 走从库 `@DS("slave")` | 走主库（默认，不加注解） |
+|----------------------|------------------------|
+| `OrderService.detail()` | `OrderService.create()` / `pay()` / `cancel()` |
+| `OrderService.myOrders()` | `CartService.add()` / `updateQuantity()` / `remove()` |
+| `CartService.myCart()` | 两个定时调度器（先查 WAIT 再更新） |
+| `MessageService.myMessages()` | MQ 消费者（插入 / 更新） |
+
+`@DS` 注解本身只是个标记，真正干活的是 starter 里的 AOP 切面：方法执行前把数据源 key 塞进 ThreadLocal，`AbstractRoutingDataSource` 据此选连接，执行完清除。
+
+**为什么"读后写"必须走主库**：`pay()` 里的 `validateOrder` 先查订单状态再改，若走从库，可能因主从延迟读到"还是 WAIT_PAY"的旧数据，逻辑就错了。
+
+### 最大的坑：主从延迟
+
+主从复制是**异步**的，主库写完，从库不是立刻有，中间有时间差。典型翻车场景：
+
+- 用户下单 → 主库删购物车 → 用户秒刷购物车列表（从库）→ 刚删的项又冒出来
+- 用户支付 → 主库改 PAID → 用户秒进订单详情（从库）→ 还显示"待支付"
+
+**避坑策略（从简单到硬核）：**
+
+1. **写后必须立刻读准的 → 强制读主库**（`@DS("master")`）：业务层底线，永远先做
+2. **半同步复制**（semi-sync）：主库提交前等从库确认收到 binlog，牺牲写性能换强一致
+3. **从库并行复制**（MySQL 5.7 MTS）：从库 SQL 线程并行重放，降低延迟
+
+本项目读方法都是"列表展示类"，容忍秒级延迟，放从库没问题；凡是要"读来改"的都留主库了，坑已被第 1 招防住。
+
+### 面试一句话总结
+
+> 「订单查询是典型的读多写少——下单低频、查单高频。我用主从分离把读流量导到从库，主库专注写。代价是引入主从延迟，所以我把"读后要判断/修改"的操作都留在主库：**读走从、写走主、判断走主**。」
+
+## 分库分表（技术储备 · 暂未落地）
+
+> 定位：思路已系统梳理，但**刻意不落地**——项目数据量远未到分表阈值，强行上等于"为了用而用"，面试反而减分。这是"学会"与"用上"的区分。
+
+### 为什么不现在做
+
+单表数据才几百行，离"几千万行"的分表阈值差了十万八千里。分库分表是**最后手段**，正确优化顺序：加索引 → 缓存 → 读写分离 → 还扛不住 → 才分库分表。前面每一步都比它便宜、副作用更小。
+
+### 什么时候该做（判断信号）
+
+- 单表数据量到了 **2000万~5000万行**（或单表几个 GB）
+- 表现：查询变慢、索引力不从心、加字段（DDL）锁表几分钟
+
+### 核心思路（四步主干）
+
+| 步骤 | 要点 |
+|------|------|
+| ① 怎么分 | 垂直：按业务拆库（拆"种类"）；水平：按列拆表（拆"数量"，重点） |
+| ② 三要素 | 分片键（选"查询必带"的字段，如 `user_id`）· 分片算法（取模/范围）· 分片数（2 的幂） |
+| ③ 三大坑 | 广播查询（不带分片键查所有表）· 跨表 join 变难 · 自增 id 失效（换雪花算法） |
+| ④ 落地 | ShardingSphere-JDBC，配置三行，对 SQL 透明路由 |
+
+### 如果将来落地，方案长这样
+
+分片键 `user_id`、取模分 4 表、ShardingSphere-JDBC：
+
+```yaml
+rules:
+  - !SHARDING
+    tables:
+      t_order:
+        actualDataNodes: ds.t_order_$->{0..3}
+        tableStrategy:
+          standard:
+            shardingColumn: user_id
+            shardingAlgorithmName: mod4
+    shardingAlgorithms:
+      mod4:
+        type: MOD
+        props:
+          sharding-count: 4
+```
+
+代码 SQL 不用改，ShardingSphere 自动路由：`WHERE user_id = 1001` → 自动落到 `t_order_1`。
+
+**难点预告**：现有 `detail(id)` / `pay` / `cancel` 按订单 id 查、不带 `user_id`，落地时需解决广播查询（基因法 / 冗余映射表 / 查询带上 user_id）。
 
 ## 性能优化
 
@@ -315,6 +486,9 @@ curl http://localhost:8083/actuator/prometheus
 docker-compose up -d
 # ★ MySQL 首次启动会自动执行 sql/order_db.sql 建表
 # ★ 数据卷持久化，删容器不丢数据
+
+# 1.5 建立 MySQL 主从复制（只需一次，幂等可重复跑）
+bash init-replication.sh
 
 # 2. 按顺序启动各服务（每个开一个终端）
 mvn spring-boot:run -pl stock-service

@@ -1,5 +1,6 @@
 package com.example.order.service.impl;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.example.common.context.UserContext;
 import com.example.common.exception.BusinessException;
@@ -51,6 +52,7 @@ public class CartServiceImpl implements CartService {
     }
 
     @Override
+    @DS("slave")
     public List<CartVO> myCart() {
         LambdaQueryWrapper<Cart> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(Cart::getUserId, UserContext.getUserId())
