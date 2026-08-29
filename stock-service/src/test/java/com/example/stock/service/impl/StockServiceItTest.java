@@ -1,6 +1,7 @@
 package com.example.stock.service.impl;
 
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
+import com.example.common.exception.BusinessException;
 import com.example.stock.entity.Stock;
 import com.example.stock.mapper.StockMapper;
 import com.example.stock.service.StockService;
@@ -27,6 +28,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 真实 MySQL 集成测试（mvn -P it test 才跑——@EnabledIfSystemProperty 门控，
@@ -146,5 +148,33 @@ class StockServiceItTest {
         assertThat(stockAfter).isEqualTo(7);
         Stock stock = stockMapper.selectById(1L);
         assertThat(stock.getStock()).isEqualTo(7);
+    }
+
+    @Test
+    void 同键扣减_数量不一致_报参数冲突() {
+        stockService.deduct("NO4", 1L, 2);    // 已按数量 2 扣过
+
+        // 同一幂等键再传数量 3 → 必须明确报"参数冲突"，不能静默回放原价
+        assertThatThrownBy(() -> stockService.deduct("NO4", 1L, 3))
+                .isInstanceOfSatisfying(BusinessException.class, e -> {
+                    assertThat(e.getCode()).isEqualTo(400);
+                    assertThat(e.getMessage()).contains("参数冲突").contains("数量");
+                });
+        // 且库存仍是 10-2=8，绝没按 3 再扣一次
+        assertThat(stockMapper.selectById(1L).getStock()).isEqualTo(8);
+    }
+
+    @Test
+    void 同键恢复_数量不一致_报参数冲突() {
+        stockService.deduct("NO5", 1L, 2);    // 10 → 8
+        stockService.restore("NO5", 1L, 2);   // 8 → 10（已按数量 2 恢复过）
+
+        // 同一幂等键再传数量 3 → 明确报"参数冲突"，不能静默跳过
+        assertThatThrownBy(() -> stockService.restore("NO5", 1L, 3))
+                .isInstanceOfSatisfying(BusinessException.class, e -> {
+                    assertThat(e.getCode()).isEqualTo(400);
+                    assertThat(e.getMessage()).contains("参数冲突").contains("数量");
+                });
+        assertThat(stockMapper.selectById(1L).getStock()).isEqualTo(10);   // 没按 3 再恢复
     }
 }

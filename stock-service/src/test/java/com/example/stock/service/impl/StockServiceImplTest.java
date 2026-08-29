@@ -44,6 +44,7 @@ class StockServiceImplTest {
         final AtomicInteger stock;
         final Set<String> applied = ConcurrentHashMap.newKeySet();   // 已抢占的幂等键
         volatile StockOperation lastResult;                          // 最近一次 markResult
+        volatile Integer lastClaimQuantity;                          // 最近一次抢占用的数量（回放要带上它）
         Supplier<Stock> stockSupplier;                               // selectById 可覆盖（测缺失/下架）
 
         FakeStock(int initial) {
@@ -77,6 +78,7 @@ class StockServiceImplTest {
                 if (!applied.add(key)) {
                     throw new DuplicateKeyException("dup " + key);
                 }
+                lastClaimQuantity = inv.getArgument(3);   // 记住本次扣/还的数量，回放时带出来
                 return 1;
             });
             when(opMapper.markResult(anyString(), anyLong(), anyString(), anyInt(), any())).thenAnswer(inv -> {
@@ -89,8 +91,20 @@ class StockServiceImplTest {
                 lastResult = op;
                 return 1;
             });
-            // 回放：同键重试时查已记录的结果
-            when(opMapper.selectOne(any())).thenAnswer(inv -> lastResult);
+            // 回放：同键重试时查已记录的结果（带上当时扣/还的数量，供数量一致性校验）
+            when(opMapper.selectOne(any())).thenAnswer(inv -> {
+                if (lastResult == null) {
+                    return null;
+                }
+                StockOperation replay = new StockOperation();
+                replay.setOrderNo(lastResult.getOrderNo());
+                replay.setProductId(lastResult.getProductId());
+                replay.setOperation(lastResult.getOperation());
+                replay.setStockAfter(lastResult.getStockAfter());
+                replay.setPrice(lastResult.getPrice());
+                replay.setQuantity(lastClaimQuantity);
+                return replay;
+            });
         }
 
         Stock currentEntity() {

@@ -547,9 +547,9 @@ docker-compose down
 `UPDATE t_product SET stock=stock-? WHERE id=? AND stock>=?`——数据库行锁天然串行化同一商品的并发扣减，只有一个请求能命中。为什么不用 Redisson 锁当闸门：锁释放和事务提交不同步，"锁已释放、事务未提交"的空窗可能被并发读穿；且锁挡不住超卖（拿锁后的 SELECT+UPDATE 依旧有竞态）。原子 UPDATE 一步到位，这也是 order-service Feign 重试后仍然不超卖的根因。
 
 **② 幂等键防重复：`t_stock_operation` 唯一键 (order_no, product_id, operation)**
-扣减/恢复先 `insertClaim` 抢占该键——撞唯一键（DuplicateKeyException）说明这个业务操作已处理过：扣减回放已记录的价格、恢复直接跳过，绝不再扣/再加。这是 Feign 重试、调度器补发的兜底：**超时重试不会双扣/双还**。
+扣减/恢复先 `insertClaim` 抢占该键——撞唯一键（DuplicateKeyException）说明这个业务操作已处理过：扣减回放已记录的价格、恢复直接跳过，绝不再扣/再加。这是 Feign 重试、调度器补发的兜底：**超时重试不会双扣/双还**。回放前还会比对已记录的数量：同一幂等键传了不同 quantity → 明确报「参数冲突」(400)，而不是静默回放——防止拿同一业务键偷改数量。
 
-> ✅ **实测结论（Testcontainers 真 MySQL，`mvn -P it test` 可复跑）**：DuplicateKeyException 在单个 `@Transactional` 方法**内部**被 catch 时，不会触发 `UnexpectedRollbackException`——异常没穿过事务拦截器边界，事务照常提交。第二个同键扣减回放成功、库存不变，恢复幂等跳过（3 个集成测试锁定该行为）。`UnexpectedRollbackException` 只出现在"内层 `@Transactional(REQUIRED)` 抛异常被外层 catch"或 JPA/Hibernate 场景。
+> ✅ **实测结论（Testcontainers 真 MySQL，`mvn -P it test` 可复跑）**：DuplicateKeyException 在单个 `@Transactional` 方法**内部**被 catch 时，不会触发 `UnexpectedRollbackException`——异常没穿过事务拦截器边界，事务照常提交。第二个同键扣减回放成功、库存不变，恢复幂等跳过；同键不同数量明确报参数冲突（5 个集成测试锁定该行为）。`UnexpectedRollbackException` 只出现在"内层 `@Transactional(REQUIRED)` 抛异常被外层 catch"或 JPA/Hibernate 场景。
 
 **③ 远程操作与本地事务的解耦**
 - **下单**：先生成订单号当幂等键，逐商品远程扣减（不在本地事务里）；本地落库失败时，把"已成功扣减的项"按幂等键补偿还回去（`compensateDeducts`）。
@@ -564,7 +564,7 @@ docker-compose down
 
 ```bash
 mvn test          # 70 个用例：鉴权 / 库存并发防超卖 / 幂等重放 / 下单补偿 / 取消 Outbox / 调度器补发 / 库存参数校验 / 下单幂等 clientRequestId / 生产密钥校验
-mvn -P it test    # 再跑 3 个真 MySQL 集成测试（Testcontainers，验证幂等回放不触发 UnexpectedRollbackException）
+mvn -P it test    # 再跑 5 个真 MySQL 集成测试（Testcontainers，验证幂等回放不触发 UnexpectedRollbackException + 同键不同数量报参数冲突）
 ```
 
-核心场景：20 线程抢 10 件库存只有 10 个成功、绝不超过库存；同键重复扣减/恢复回放不双扣双还；下单落库失败补偿已扣库存；取消只写 STOCK_RESTORE 事件不同步远程调；调度器超时退回 WAIT 重试、且重试不双还；库存接口 quantity/productId/orderNo 缺参/非数字/0/负数/超长全部 400；带 clientRequestId 重复下单回放已有订单且不碰库存；真 MySQL 下同键重复扣减第二次回放不抛 UnexpectedRollbackException。
+核心场景：20 线程抢 10 件库存只有 10 个成功、绝不超过库存；同键重复扣减/恢复回放不双扣双还、同键不同数量明确报参数冲突；下单落库失败补偿已扣库存；取消只写 STOCK_RESTORE 事件不同步远程调；调度器超时退回 WAIT 重试、且重试不双还；库存接口 quantity/productId/orderNo 缺参/非数字/0/负数/超长全部 400；带 clientRequestId 重复下单回放已有订单且不碰库存；真 MySQL 下同键重复扣减第二次回放不抛 UnexpectedRollbackException。

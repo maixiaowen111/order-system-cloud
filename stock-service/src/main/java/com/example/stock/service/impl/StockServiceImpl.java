@@ -14,6 +14,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Objects;
 
 /**
  * 库存服务实现 — 并发安全靠两条，不靠分布式锁：
@@ -48,6 +49,7 @@ public class StockServiceImpl implements StockService {
         } catch (DuplicateKeyException e) {
             StockOperation done = findExisting(orderNo, productId, StockOperation.OP_DEDUCT);
             if (done != null && done.getStockAfter() != null) {
+                assertSameQuantity(done, quantity, "扣减");
                 log.info("幂等命中（扣减）：orderNo={}, productId={} 已处理过，回放结果", orderNo, productId);
                 return done.getPrice();
             }
@@ -82,8 +84,14 @@ public class StockServiceImpl implements StockService {
         try {
             stockOperationMapper.insertClaim(orderNo, productId, StockOperation.OP_RESTORE, quantity);
         } catch (DuplicateKeyException e) {
-            log.info("幂等命中（恢复）：orderNo={}, productId={} 已恢复过，跳过", orderNo, productId);
-            return;
+            StockOperation done = findExisting(orderNo, productId, StockOperation.OP_RESTORE);
+            if (done != null && done.getStockAfter() != null) {
+                assertSameQuantity(done, quantity, "恢复");
+                log.info("幂等命中（恢复）：orderNo={}, productId={} 已恢复过，跳过", orderNo, productId);
+                return;
+            }
+            // 同键并发在途时让调用方稍后重试
+            throw new BusinessException(500, "该恢复请求正在处理中，请稍后重试");
         }
 
         // ② 原子恢复：加操作无超卖风险，直接加
@@ -108,5 +116,19 @@ public class StockServiceImpl implements StockService {
                 .eq(StockOperation::getOrderNo, orderNo)
                 .eq(StockOperation::getProductId, productId)
                 .eq(StockOperation::getOperation, operation));
+    }
+
+    /**
+     * 幂等回放前校验数量一致：同一个幂等键 (orderNo, productId, operation) 只对应一次"扣/还"。
+     * 若重试传入的数量和已处理的数量不一致，说明调用方在拿同一业务键"偷偷改数量"——
+     * 必须明确报参数冲突，而不是静默回放（否则同键不同 quantity 会造成调用方以为生效了）。
+     */
+    private void assertSameQuantity(StockOperation done, Integer requested, String action) {
+        if (!Objects.equals(done.getQuantity(), requested)) {
+            throw new BusinessException(400,
+                    "参数冲突：订单 " + done.getOrderNo() + " 商品 " + done.getProductId()
+                            + " 的" + action + "已处理过（数量=" + done.getQuantity()
+                            + "），本次请求数量=" + requested + "，同一幂等键不允许修改数量");
+        }
     }
 }
