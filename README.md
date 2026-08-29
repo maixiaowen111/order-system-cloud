@@ -67,10 +67,10 @@ order-system-cloud/
 │   └── config/
 │       └── FeignConfig.java  服务间鉴权分离（X-Internal-Key 服务凭证 + X-User-Id 用户身份 + X-Trace-Id 链路追踪）
 │   ├── consumer/           RocketMQ 消费者
-│   ├── scheduler/           定时任务（MQ补发 + ACK兜底）
+│   ├── scheduler/           定时任务（事件补发：MQ + 库存恢复 STOCK_RESTORE）
 │   └── validate/            下单责任链校验
-├── stock-service/           库存服务（扣减、恢复、Redisson 分布式锁）
-└── sql/                     DDL 建表脚本（8 张表）
+├── stock-service/           库存服务（扣减/恢复：原子 UPDATE + 幂等键，见「分布式一致性」）
+└── sql/                     DDL 建表脚本（8 张表 + t_stock_operation 幂等表）
 ```
 
 ## 核心数据库表（8 张）
@@ -82,7 +82,7 @@ order-system-cloud/
 | `t_cart` | 购物车 | |
 | `t_order` | 订单主表 | |
 | `t_order_item` | 订单详情（快照） | |
-| `t_event_record` | **生产者**本地事件表，保证消息不丢（Transactional Outbox） | ✅ 事务内只插 WAIT 记录，独立发布器异步补发 |
+| `t_event_record` | **生产者**本地事件表（业务与事件同事务落库，Transactional Outbox） | ✅ 事务内只插 WAIT 记录，独立发布器异步补发 |
 | `t_message` | **消费者**业务结果表，展示给用户 | ✅ 积分/短信/推送记录 |
 | `t_message_process_record` | **消费者**处理标记表，防重复消费 | ✅ msg_id 唯一索引，前置检查 |
 
@@ -97,7 +97,7 @@ order-system-cloud/
 | 数据库 | MySQL 8.0 InnoDB | 订单、商品、用户 |
 | 读写分离 | Dynamic-Datasource + MySQL 主从复制 | 读走从库、写走主库，降低主库读压力 |
 | 缓存 | Redis | 商品缓存、Token 黑名单 |
-| 分布式锁 | Redisson | 库存扣减 / 恢复一致并发控制（同一把 `lock:product:{id}`） |
+| 并发控制 | MySQL 原子 UPDATE + 影响行数闸门 | 防超卖：`WHERE stock>=?` 一步到位，不依赖分布式锁 |
 | 消息队列 | RocketMQ | 下单后异步处理积分/短信/推送，削峰解耦 |
 | 监控 | Prometheus + Micrometer | JVM 指标采集，对接 Grafana 可视化 |
 | 认证 | JWT (jjwt 0.12) | 无状态鉴权，跨服务通用 |
@@ -534,3 +534,27 @@ docker-compose down
 | 部署 | `java -jar` 一条命令 | 按需独立部署 |
 | 扩容 | 整体扩容 | 哪里瓶颈扩哪里 |
 | 适用场景 | 小团队、低并发 | 多团队、高并发、需要故障隔离 |
+
+## 分布式一致性（库存：扣减 / 恢复）
+
+单体版扣库存是本地事务，微服务拆开后 `@Transactional` 管不到远程调用——这是拆微服务最该埋单的地方。落地三件事（每件都有测试覆盖）：
+
+**① 防超卖：原子 UPDATE，不用分布式锁**
+`UPDATE t_product SET stock=stock-? WHERE id=? AND stock>=?`——数据库行锁天然串行化同一商品的并发扣减，只有一个请求能命中。为什么不用 Redisson 锁当闸门：锁释放和事务提交不同步，"锁已释放、事务未提交"的空窗可能被并发读穿；且锁挡不住超卖（拿锁后的 SELECT+UPDATE 依旧有竞态）。原子 UPDATE 一步到位，这也是 order-service Feign 重试后仍然不超卖的根因。
+
+**② 幂等键防重复：`t_stock_operation` 唯一键 (order_no, product_id, operation)**
+扣减/恢复先 `insertClaim` 抢占该键——撞唯一键（DuplicateKeyException）说明这个业务操作已处理过：扣减回放已记录的价格、恢复直接跳过，绝不再扣/再加。这是 Feign 重试、调度器补发的兜底：**超时重试不会双扣/双还**。
+
+**③ 远程操作与本地事务的解耦**
+- **下单**：先生成订单号当幂等键，逐商品远程扣减（不在本地事务里）；本地落库失败时，把"已成功扣减的项"按幂等键补偿还回去（`compensateDeducts`）。
+- **取消**：抢到取消权后**不同步**远程还库存（远程超时会卡住本地事务、回滚还会撤掉"已取消"状态），而是写一条 `STOCK_RESTORE` 的 Outbox 事件，与取消同事务落库，由 `EventRetryScheduler` 独立补发。Feign 配了超时重试（`Retryer.Default(100,1000,3)`），配合幂等键，重试变成无害回放。
+
+## 测试
+
+纯 Mockito 单元测试，mock 掉 Redis / Feign 等外部依赖，任何机器都能跑绿：
+
+```bash
+mvn test   # 47 个用例：鉴权 / 库存并发防超卖 / 幂等重放 / 下单补偿 / 取消 Outbox / 调度器补发 / 生产密钥校验
+```
+
+核心场景：20 线程抢 10 件库存只有 10 个成功、绝不超过库存；同键重复扣减/恢复回放不双扣双还；下单落库失败补偿已扣库存；取消只写 STOCK_RESTORE 事件不同步远程调；调度器超时退回 WAIT 重试、且重试不双还。

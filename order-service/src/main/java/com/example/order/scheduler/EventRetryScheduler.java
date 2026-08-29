@@ -2,7 +2,9 @@ package com.example.order.scheduler;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.example.order.entity.EventRecord;
+import com.example.order.feign.StockFeignClient;
 import com.example.order.mapper.EventRecordMapper;
+import com.example.order.service.impl.CompensationService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -14,15 +16,21 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 事件重试调度器 — 独立的 Outbox 发布器，定时扫描待发送事件，补发 MQ
+ * 事件重试调度器 — 独立的 Outbox 发布器，定时扫描待发送事件，按类型补发：
  *
- * 场景：下单只把事件落库（status=WAIT，与订单同事务），本调度器每 5 秒扫描一次，
- *       拿到一条就发一条，成功标记 SUCCESS。发 MQ 时 Broker 宕机 → 记录留在 WAIT →
+ *   · ORDER_CREATED    → 发 RocketMQ（下单后通知积分/短信/推送）
+ *   · STOCK_RESTORE    → 调 stock-service 恢复库存（取消订单时，Feign 补发）
+ *   · STOCK_COMPENSATE → 调 stock-service 恢复库存（下单失败、同步补偿失败的持久化兜底）
+ *
+ * 场景：业务只把事件落库（status=WAIT，与业务同事务），本调度器每 5 秒扫描一次，
+ *       拿到一条就发一条，成功标记 SUCCESS。下游不可用 → 记录留在 WAIT →
  *       下个周期重试，直到成功或超过最大重试进入死信（FAIL）。
+ *       库存恢复补发带幂等键（orderNo+productId+RESTORE），重试绝不重复加库存。
  *
  * 防重复领取：发送前先 claimForSend() 条件更新（WAIT→SENDING，影响行数做闸门）。
  *   多实例部署时两个调度器可能同时扫到同一条记录，谁先 claim 谁发，另一个跳过。
@@ -36,9 +44,11 @@ public class EventRetryScheduler {
 
     /** SENDING 超过该时长视为发送实例崩溃留下的僵尸，收回 WAIT */
     private static final int STUCK_MINUTES = 10;
+    private static final String EVENT_STOCK_RESTORE = "STOCK_RESTORE";
 
     private final EventRecordMapper eventRecordMapper;
     private final RocketMQTemplate rocketMQTemplate;
+    private final StockFeignClient stockFeignClient;
     private final ObjectMapper objectMapper;
 
     @Scheduled(fixedDelay = 5000)
@@ -64,15 +74,16 @@ public class EventRetryScheduler {
             try {
                 Map<String, Object> data = objectMapper.readValue(
                         record.getEventData(), new TypeReference<Map<String, Object>>() {});
-                Message<Map<String, Object>> message = MessageBuilder
-                        .withPayload(data)
-                        .setHeader("KEYS", record.getOrderNo())
-                        .build();
-                rocketMQTemplate.syncSend("ORDER_TOPIC", message, 3000);
-
+                if (EVENT_STOCK_RESTORE.equals(record.getEventType())
+                        || CompensationService.EVENT_STOCK_COMPENSATE.equals(record.getEventType())) {
+                    deliverStockRestore(record.getOrderNo(), data);   // 恢复库存：Feign 补发
+                } else {
+                    deliverToMq(record.getOrderNo(), data);           // 其他：发 RocketMQ
+                }
                 record.setStatus("SUCCESS");
                 eventRecordMapper.updateById(record);
-                log.info("[补发] 事件发送成功，id={}, orderNo={}", record.getId(), record.getOrderNo());
+                log.info("[补发] 事件发送成功，id={}, orderNo={}, type={}",
+                        record.getId(), record.getOrderNo(), record.getEventType());
             } catch (Exception e) {
                 // 发送失败 → 状态回滚回 WAIT，按指数退避排下次重试
                 int retry = record.getRetryCount() + 1;
@@ -89,5 +100,37 @@ public class EventRetryScheduler {
                 eventRecordMapper.updateById(record);
             }
         }
+    }
+
+    /** 发 RocketMQ（ORDER_CREATED 等业务事件） */
+    private void deliverToMq(String orderNo, Map<String, Object> data) {
+        Message<Map<String, Object>> message = MessageBuilder
+                .withPayload(data)
+                .setHeader("KEYS", orderNo)
+                .build();
+        rocketMQTemplate.syncSend("ORDER_TOPIC", message, 3000);
+    }
+
+    /**
+     * 恢复库存（STOCK_RESTORE / STOCK_COMPENSATE）：逐项调 stock-service，每项带幂等键。
+     * 两种事件来源不同（正常取消 / 下单失败补偿兜底），补发链路共用。
+     * 超时/下游不可用会抛异常 → 由外层 catch 退回 WAIT 按退避重试；
+     * 即使请求其实已生效（超时前到达），幂等键也能让重试变成无害回放。
+     */
+    private void deliverStockRestore(String orderNo, Map<String, Object> data) {
+        Object rawItems = data.get("items");
+        if (!(rawItems instanceof List)) {
+            throw new IllegalStateException("STOCK_RESTORE 事件缺少 items 数据");
+        }
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> items = (List<Map<String, Object>>) rawItems;
+        for (Map<String, Object> item : items) {
+            Map<String, Object> body = new HashMap<>();
+            body.put("orderNo", orderNo);
+            body.put("productId", item.get("productId"));
+            body.put("quantity", item.get("quantity"));
+            stockFeignClient.restore(body);
+        }
+        log.info("[补发] 库存恢复完成，orderNo={}, 商品数={}", orderNo, items.size());
     }
 }

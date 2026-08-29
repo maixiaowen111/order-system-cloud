@@ -2,6 +2,8 @@ package com.example.order.service.impl;
 
 import com.example.common.context.UserContext;
 import com.example.common.exception.BusinessException;
+import com.example.order.dto.CreateOrderDTO;
+import com.example.order.entity.Cart;
 import com.example.order.entity.Order;
 import com.example.order.entity.OrderItem;
 import com.example.order.feign.ProductFeignClient;
@@ -23,38 +25,53 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 微服务订单的归属校验 + 状态条件更新（mock mapper，不碰真库）：
+ * 微服务订单的归属校验 + 状态条件更新 + 分布式一致性（mock mapper，不碰真库）：
  *   归属：订单含收件人信息，detail/pay/cancel 都只能动自己的订单（403）
- *   并发：支付/取消用条件更新（markPaid/markCancelled 影响行数当闸门），
- *         没抢到的人不能改状态，更不能再恢复一次库存。
+ *   并发：支付/取消用条件更新（markPaid/markCancelled 影响行数当闸门）
+ *   一致性（本次新增）：
+ *     · cancel 不再同步远程还库存，而是写 STOCK_RESTORE 的 Outbox 事件，交给调度器补发
+ *     · create 扣库存成功后本地落库失败 → 补偿恢复已扣库存（带幂等键）
  */
 class OrderServiceImplTest {
 
     private OrderMapper orderMapper;
     private OrderItemMapper orderItemMapper;
+    private CartMapper cartMapper;
     private StockFeignClient stockFeignClient;
+    private ProductFeignClient productFeignClient;
+    private EventRecordMapper eventRecordMapper;
+    private OrderValidateHandler orderValidateChain;
+    private CompensationService compensationService;
     private OrderServiceImpl service;
 
     @BeforeEach
     void setUp() {
         orderMapper = mock(OrderMapper.class);
         orderItemMapper = mock(OrderItemMapper.class);
-        CartMapper cartMapper = mock(CartMapper.class);
+        cartMapper = mock(CartMapper.class);
         stockFeignClient = mock(StockFeignClient.class);
-        ProductFeignClient productFeignClient = mock(ProductFeignClient.class);
-        EventRecordMapper eventRecordMapper = mock(EventRecordMapper.class);
-        OrderValidateHandler orderValidateChain = mock(OrderValidateHandler.class);
+        productFeignClient = mock(ProductFeignClient.class);
+        eventRecordMapper = mock(EventRecordMapper.class);
+        orderValidateChain = mock(OrderValidateHandler.class);
+        compensationService = mock(CompensationService.class);
 
-        service = new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
+        service = serviceWith(new ObjectMapper());
+    }
+
+    /** 用指定 ObjectMapper 构造 service（序列化失败的用例注入坏 mapper） */
+    private OrderServiceImpl serviceWith(ObjectMapper om) {
+        return new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
                 stockFeignClient, productFeignClient, eventRecordMapper,
-                new ObjectMapper(), orderValidateChain);
+                om, orderValidateChain, compensationService);
     }
 
     @AfterEach
@@ -98,7 +115,7 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void 不是订单主人_取消403_不碰状态不还库存() {
+    void 不是订单主人_取消403_不碰状态() {
         when(orderMapper.selectById(1L)).thenReturn(orderOf5(1L, "WAIT_PAY"));
         UserContext.set(99L, "b", "USER");
 
@@ -106,7 +123,6 @@ class OrderServiceImplTest {
 
         assertThat(((BusinessException) t).getCode()).isEqualTo(403);
         verify(orderMapper, never()).markCancelled(any());
-        verify(stockFeignClient, never()).restore(any());
     }
 
     @Test
@@ -135,7 +151,7 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void 并发取消_条件更新0行_拦下且绝不重复恢复库存() {
+    void 并发取消_条件更新0行_拦下且不安排恢复() {
         when(orderMapper.selectById(1L)).thenReturn(orderOf5(1L, "WAIT_PAY"));
         UserContext.set(5L, "a", "USER");
         // 另一个并发请求已抢先取消 → 本次 markCancelled 影响 0 行
@@ -145,8 +161,8 @@ class OrderServiceImplTest {
 
         assertThat(((BusinessException) t).getCode()).isEqualTo(400);
         assertThat(((BusinessException) t).getMessage()).contains("不允许取消");
-        // 关键：没抢到取消权，绝不能还库存（否则两个取消各还一次，库存被凭空加回去）
-        verify(stockFeignClient, never()).restore(any());
+        // 关键：没抢到取消权，绝不能安排恢复（否则两个取消各恢复一次，库存被凭空加回去）
+        verify(eventRecordMapper, never()).insert(any());
     }
 
     @Test
@@ -161,7 +177,7 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void 取消成功_先抢到取消权_再恢复库存() {
+    void 取消成功_抢到取消权_写STOCK_RESTORE事件_不同步远程还库存() {
         when(orderMapper.selectById(1L)).thenReturn(orderOf5(1L, "WAIT_PAY"));
         UserContext.set(5L, "a", "USER");
         when(orderMapper.markCancelled(1L)).thenReturn(1);
@@ -173,11 +189,13 @@ class OrderServiceImplTest {
         service.cancel(1L);
 
         verify(orderMapper).markCancelled(1L);
-        // 只有赢家才恢复库存，恢复的是订单里每一项的数量
-        verify(stockFeignClient).restore(argThat(body ->
-                body != null
-                        && Long.valueOf(10L).equals(body.get("productId"))
-                        && Integer.valueOf(2).equals(body.get("quantity"))));
+        // 远程还库存不在本地事务里同步做（超时会把取消一起拖垮）——落 Outbox 事件给调度器
+        verify(stockFeignClient, never()).restore(any());
+        verify(eventRecordMapper).insert(argThat(rec ->
+                "STOCK_RESTORE".equals(rec.getEventType())
+                        && rec.getEventData() != null
+                        && rec.getEventData().contains("10")   // 明细里带 productId
+                        && rec.getEventData().contains("2"))); // 明细里带数量
     }
 
     @Test
@@ -188,5 +206,156 @@ class OrderServiceImplTest {
         Throwable t = catchThrowable(() -> service.cancel(1L));
 
         assertThat(((BusinessException) t).getCode()).isEqualTo(404);
+    }
+
+    // ---------- 一致性：create 扣库存成功但本地落库失败 → 补偿 ----------
+
+    @Test
+    void 下单本地落库失败_补偿恢复已扣库存() {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any())).thenThrow(new RuntimeException("数据库写入失败"));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isNotNull();
+        // 远程已扣的库存必须补偿还回去：带幂等键 orderNo + 商品 + 数量
+        verify(stockFeignClient).restore(argThat(body ->
+                body.get("orderNo") != null
+                        && Long.valueOf(10L).equals(body.get("productId"))
+                        && Integer.valueOf(2).equals(body.get("quantity"))));
+    }
+
+    @Test
+    void 下单库存不足_不补偿已失败项_补偿此前成功项() {
+        Cart ok = new Cart();
+        ok.setId(1L);
+        ok.setUserId(5L);
+        ok.setProductId(10L);
+        ok.setQuantity(1);
+        Cart bad = new Cart();
+        bad.setId(2L);
+        bad.setUserId(5L);
+        bad.setProductId(20L);
+        bad.setQuantity(1);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(ok, bad));
+        // 商品 10 扣成功；商品 20 库存不足（扣减抛业务异常）
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(productFeignClient.detail(20L))
+                .thenReturn(Map.of("data", Map.of("name", "平板", "price", "3999.00")));
+        // argThat 要 null 安全：Mockito 在第二次 when 时用 deduct(null) 占位调用去匹配已注册的 stub
+        when(stockFeignClient.deduct(argThat(b -> b != null && Long.valueOf(10L).equals(b.get("productId")))))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(stockFeignClient.deduct(argThat(b -> b != null && Long.valueOf(20L).equals(b.get("productId")))))
+                .thenThrow(new BusinessException(400, "库存不足"));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L, 2L));
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(((BusinessException) t).getMessage()).contains("库存不足");
+        // 补偿只覆盖"已成功扣减"的商品 10；商品 20 根本没扣到，绝不能补偿加回去
+        verify(stockFeignClient).restore(argThat(body ->
+                Long.valueOf(10L).equals(body.get("productId"))));
+        verify(stockFeignClient, never()).restore(argThat(body ->
+                Long.valueOf(20L).equals(body.get("productId"))));
+    }
+
+    @Test
+    void 同步补偿恢复库存失败_进持久化补偿任务_不静默丢() {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any())).thenThrow(new RuntimeException("数据库写入失败"));
+        // 补偿的同步恢复也失败（下游暂时不可用）
+        when(stockFeignClient.restore(any())).thenThrow(new RuntimeException("restore timeout"));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isNotNull();
+        // 补偿失败不能只打印日志：进持久化补偿任务（独立事务落 STOCK_COMPENSATE 事件，
+        // 调度器自动重试，带幂等键），绝不静默丢补偿
+        verify(compensationService).enqueueRestore(anyString(), eq(10L), eq(2));
+    }
+
+    @Test
+    void 下单事件序列化失败_抛异常回滚_不留无事件的订单() throws Exception {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        // 落库全部成功，只有 Outbox 事件序列化失败 → 必须抛异常回滚
+        when(orderMapper.insert(any())).thenReturn(1);
+        UserContext.set(5L, "a", "USER");
+
+        ObjectMapper failing = mock(ObjectMapper.class);
+        when(failing.writeValueAsString(any())).thenThrow(new RuntimeException("boom"));
+        service = serviceWith(failing);
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(IllegalStateException.class);
+        // 事件没落库，异常上抛 → 真实事务里订单一起回滚，绝不出现"订单提交了、事件没有"
+        verify(eventRecordMapper, never()).insert(any());
+        // 已扣的库存仍要补偿还回去（补偿跑在 catch 里、抛异常前）
+        verify(stockFeignClient).restore(any());
+    }
+
+    @Test
+    void 取消事件序列化失败_抛异常回滚_取消不生效() throws Exception {
+        when(orderMapper.selectById(1L)).thenReturn(orderOf5(1L, "WAIT_PAY"));
+        UserContext.set(5L, "a", "USER");
+        when(orderMapper.markCancelled(1L)).thenReturn(1);
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(2);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+
+        ObjectMapper failing = mock(ObjectMapper.class);
+        when(failing.writeValueAsString(any())).thenThrow(new RuntimeException("boom"));
+        service = serviceWith(failing);
+
+        Throwable t = catchThrowable(() -> service.cancel(1L));
+
+        assertThat(t).isInstanceOf(IllegalStateException.class);
+        // 事件没落库、异常上抛 → 真实事务回滚 markCancelled，订单留在 WAIT_PAY
+        // （宁可取消不生效让用户重试，也绝不能让"订单已取消、库存恢复事件没有"）
+        verify(eventRecordMapper, never()).insert(any());
+        verify(stockFeignClient, never()).restore(any());
     }
 }

@@ -2,6 +2,7 @@ package com.example.order.config;
 
 import com.example.common.context.UserContext;
 import feign.RequestInterceptor;
+import feign.Retryer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -57,5 +58,16 @@ public class FeignConfig {
                 template.header("X-User-Id", String.valueOf(UserContext.getUserId()));
             }
         };
+    }
+
+    /**
+     * 服务间调用超时重试：连接超时/读超时等可重试异常最多重试到 maxAttempts 次。
+     * 之前默认是 Retryer.NEVER_RETRY——超时直接抛给业务，远程扣库存/恢复一旦超时，
+     * 如果请求其实已生效，业务层重试又可能双扣。现在配合 stock-service 的幂等键
+     * （orderNo+productId+operation），重试安全：第二次命中直接回放，不双扣/双还。
+     */
+    @Bean
+    public Retryer feignRetryer() {
+        return new Retryer.Default(100, 1000, 3);   // 起始100ms，上限1s，最多3次尝试
     }
 }

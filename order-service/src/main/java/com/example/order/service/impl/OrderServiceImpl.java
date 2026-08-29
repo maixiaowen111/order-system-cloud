@@ -38,13 +38,29 @@ import java.util.stream.Collectors;
  * 和单体版的关键区别：
  *   ① 扣库存 → 调用 stock-service（OpenFeign），不再直接操作 t_product
  *   ② 查商品信息 → 调用 product-service（OpenFeign）
- *   ③ 分布式锁在 stock-service 内部，order-service 不关心锁
- *   ④ 移除 Cart、EventRecord 逻辑（简化为核心流程）
+ *   ③ 远程库存操作不靠本地事务保证——见 create 的补偿、cancel 的 Outbox
+ *
+ * 分布式一致性（本次加的核心）：
+ *   · create：扣库存是远程调用，不在本地事务里。先把订单号生成出来当幂等键，
+ *     逐个商品远程扣减；本地落库失败时，把"已成功扣减的项"按幂等键补偿还回去。
+ *     补偿同步失败不放弃：进持久化补偿任务（STOCK_COMPENSATE 事件）由调度器自动重试。
+ *   · Outbox 事件序列化失败一律抛异常回滚——订单/取消与事件必须同事务共存亡，
+ *     绝不允许"业务提交了、事件没有"的中间态。
+ *   · cancel：抢到取消权后不在这里同步远程还库存（远程调用超时会卡住本地事务、
+ *     回滚还会把"已取消"状态撤掉），而是写一条 STOCK_RESTORE 的 Outbox 事件，
+ *     和取消同事务落库，交给 EventRetryScheduler 独立补发，带幂等键防重复还。
+ *   · stock-service 端：原子 UPDATE + (orderNo, productId, operation) 幂等键，
+ *     保证 Feign 重试/调度器补发绝不双扣/双还。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderServiceImpl implements OrderService {
+
+    /** Outbox 事件类型：订单创建（发 MQ） */
+    private static final String EVENT_ORDER_CREATED = "ORDER_CREATED";
+    /** Outbox 事件类型：取消订单恢复库存（调度器 Feign 补发） */
+    private static final String EVENT_STOCK_RESTORE = "STOCK_RESTORE";
 
     private final OrderMapper orderMapper;
     private final OrderItemMapper orderItemMapper;
@@ -54,6 +70,7 @@ public class OrderServiceImpl implements OrderService {
     private final EventRecordMapper eventRecordMapper;
     private final ObjectMapper objectMapper;
     private final OrderValidateHandler orderValidateChain;
+    private final CompensationService compensationService;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -71,75 +88,73 @@ public class OrderServiceImpl implements OrderService {
             throw new BusinessException(400, String.join("; ", ctx.getErrors()));
         }
 
+        // 订单号提前生成：它是扣库存幂等键的一部分（orderNo+productId+operation）
+        String orderNo = generateOrderNo();
+
         BigDecimal totalAmount = BigDecimal.ZERO;
         List<OrderItem> orderItems = new ArrayList<>();
+        // 本次已成功扣减的项：本地落库失败时按它补偿还库存
+        List<Map<String, Object>> deductedItems = new ArrayList<>();
+        Order order = null;
 
-        // 2. 逐条处理
-        for (Cart cart : cartList) {
-            // 2a. 通过 Feign 从 product-service 获取商品信息
-            Map<String, Object> productMap = productFeignClient.detail(cart.getProductId());
-            Map<String, Object> productData = (Map<String, Object>) productMap.get("data");
-            if (productData == null) {
-                throw new BusinessException(400, "商品不存在");
+        try {
+            // 3. 逐条处理：查商品 + 远程扣库存（带幂等键 orderNo）
+            for (Cart cart : cartList) {
+                Map<String, Object> productMap = productFeignClient.detail(cart.getProductId());
+                Map<String, Object> productData = (Map<String, Object>) productMap.get("data");
+                if (productData == null) {
+                    throw new BusinessException(400, "商品不存在");
+                }
+                String productName = (String) productData.get("name");
+                BigDecimal productPrice = new BigDecimal(productData.get("price").toString());
+
+                Map<String, Object> deductBody = new HashMap<>();
+                deductBody.put("orderNo", orderNo);
+                deductBody.put("productId", cart.getProductId());
+                deductBody.put("quantity", cart.getQuantity());
+                Map<String, Object> deductResult = stockFeignClient.deduct(deductBody);
+                // stock-service 返回 {"code":200, "data":{"price":8999.00}}，只有扣成功才返回
+                deductedItems.add(Map.of("productId", cart.getProductId(), "quantity", cart.getQuantity()));
+
+                OrderItem item = new OrderItem();
+                item.setProductId(cart.getProductId());
+                item.setProductName(productName);
+                item.setProductPrice(productPrice);
+                item.setQuantity(cart.getQuantity());
+                BigDecimal itemTotal = productPrice.multiply(BigDecimal.valueOf(cart.getQuantity()));
+                item.setTotalPrice(itemTotal);
+                orderItems.add(item);
+
+                totalAmount = totalAmount.add(itemTotal);
             }
-            String productName = (String) productData.get("name");
-            BigDecimal productPrice = new BigDecimal(productData.get("price").toString());
 
-            // 2b. 通过 Feign 调用 stock-service 扣库存
-            Map<String, Object> deductBody = new HashMap<>();
-            deductBody.put("productId", cart.getProductId());
-            deductBody.put("quantity", cart.getQuantity());
-            Map<String, Object> deductResult = stockFeignClient.deduct(deductBody);
-            // stock-service 返回 {"code":200, "data":{"price":8999.00}}
+            // 4. 本地落库：订单 + 明细 + 事件 + 删购物车（同一事务）
+            order = new Order();
+            order.setOrderNo(orderNo);
+            order.setUserId(userId);
+            order.setTotalAmount(totalAmount);
+            order.setStatus("WAIT_PAY");
+            order.setReceiverName(dto.getReceiverName());
+            order.setReceiverPhone(dto.getReceiverPhone());
+            order.setReceiverAddress(dto.getReceiverAddress());
+            orderMapper.insert(order);
 
-            Map<String, Object> deductData = (Map<String, Object>) deductResult.get("data");
+            for (OrderItem item : orderItems) {
+                item.setOrderId(order.getId());
+                item.setOrderNo(orderNo);
+                orderItemMapper.insert(item);
+            }
 
-            // 2c. 构建订单详情（快照）
-            OrderItem item = new OrderItem();
-            item.setProductId(cart.getProductId());
-            item.setProductName(productName);
-            item.setProductPrice(productPrice);
-            item.setQuantity(cart.getQuantity());
-            BigDecimal itemTotal = productPrice.multiply(BigDecimal.valueOf(cart.getQuantity()));
-            item.setTotalPrice(itemTotal);
-            orderItems.add(item);
-
-            totalAmount = totalAmount.add(itemTotal);
+            cartMapper.deleteBatchIds(dto.getCartIds());
+            recordOrderEvent(order);   // Outbox：ORDER_CREATED 事件与订单同事务落库
+        } catch (RuntimeException e) {
+            // 本地事务回滚挡不住"远程已经扣掉的库存"——补偿还回去。
+            // 补偿带幂等键（orderNo+productId+RESTORE），stock-service 端绝不让它重复加。
+            compensateDeducts(orderNo, deductedItems);
+            throw e;
         }
-
-        // 3. 生成订单号
-        String orderNo = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-                + UUID.randomUUID().toString().substring(0, 6);
-
-        // 4. 保存订单
-        Order order = new Order();
-        order.setOrderNo(orderNo);
-        order.setUserId(userId);
-        order.setTotalAmount(totalAmount);
-        order.setStatus("WAIT_PAY");
-        order.setReceiverName(dto.getReceiverName());
-        order.setReceiverPhone(dto.getReceiverPhone());
-        order.setReceiverAddress(dto.getReceiverAddress());
-        orderMapper.insert(order);
-
-        // 5. 保存订单详情
-        for (OrderItem item : orderItems) {
-            item.setOrderId(order.getId());
-            item.setOrderNo(orderNo);
-            orderItemMapper.insert(item);
-        }
-
-        // 6. 删除购物车
-        cartMapper.deleteBatchIds(dto.getCartIds());
 
         log.info("订单创建成功，orderNo={}, totalAmount={}", orderNo, totalAmount);
-
-        // 7. 记录事件（Outbox 模式）— 只在本地事务落库，不在这里发 MQ
-        //    为什么不在事务里同步发：万一发出去后事务又回滚，消费者就处理了一条
-        //    不存在的订单（幻读消息）。落库后由 EventRetryScheduler 独立发布，
-        //    事务提交了它才发，天然对齐"订单在库、事件才发"。
-        recordOrderEvent(order);
-
         return buildVO(order, orderItems);
     }
 
@@ -192,17 +207,14 @@ public class OrderServiceImpl implements OrderService {
             throw new BusinessException(400, "订单状态不允许取消，当前：" + order.getStatus());
         }
 
-        // 抢到取消权才恢复库存——绝不让两个并发取消各恢复一次
-        // （恢复是加操作，重复执行会把库存凭空加回去）
+        // 抢到取消权才安排恢复库存——但不在本地事务里同步调远程还库存：
+        //   · 远程调用超时会把本地事务一起拖垮、回滚撤销"已取消"，得不偿失；
+        //   · 改成写一条 STOCK_RESTORE 的 Outbox 事件（与取消同事务落库），
+        //     提交后由 EventRetryScheduler 独立补发，带幂等键，超时自动重试。
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(OrderItem::getOrderId, orderId);
-        for (OrderItem item : orderItemMapper.selectList(wrapper)) {
-            Map<String, Object> body = new HashMap<>();
-            body.put("productId", item.getProductId());
-            body.put("quantity", item.getQuantity());
-            stockFeignClient.restore(body);
-        }
-        log.info("订单已取消，orderNo={}", order.getOrderNo());
+        recordStockRestoreEvent(order.getOrderNo(), orderItemMapper.selectList(wrapper));
+        log.info("订单已取消，orderNo={}，库存恢复交给调度器补发", order.getOrderNo());
     }
 
     /** 订单不存在 → 404 */
@@ -223,6 +235,43 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
+    private String generateOrderNo() {
+        return LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
+                + UUID.randomUUID().toString().substring(0, 6);
+    }
+
+    /**
+     * 下单失败补偿：把本次已成功扣减的库存按幂等键还回去。
+     * 补偿在本地事务回滚之后才真正有意义，所以放在 catch 里、异常重抛前执行。
+     * stock-service 的 restore 带幂等键，补偿重复调用不会凭空加库存。
+     *
+     * 补偿本身也可能失败（下游暂时不可用）——不能只打印日志就放弃，否则库存永久少扣：
+     * 同步恢复失败的项转入持久化补偿任务（CompensationService，REQUIRES_NEW 独立事务
+     * 落 STOCK_COMPENSATE 事件），由 EventRetryScheduler 定时补发、自动重试，
+     * 直到成功或超过最大重试进入死信（FAIL）。
+     */
+    private void compensateDeducts(String orderNo, List<Map<String, Object>> deductedItems) {
+        if (deductedItems.isEmpty()) {
+            return;
+        }
+        log.warn("下单失败，补偿恢复已扣库存，orderNo={}, 商品数={}", orderNo, deductedItems.size());
+        for (Map<String, Object> item : deductedItems) {
+            Map<String, Object> body = new HashMap<>();
+            body.put("orderNo", orderNo);
+            body.put("productId", item.get("productId"));
+            body.put("quantity", item.get("quantity"));
+            try {
+                stockFeignClient.restore(body);
+            } catch (Exception e) {
+                log.error("同步补偿恢复库存失败，转入持久化补偿任务，orderNo={}, productId={}",
+                        orderNo, item.get("productId"), e);
+                compensationService.enqueueRestore(orderNo,
+                        ((Number) item.get("productId")).longValue(),
+                        ((Number) item.get("quantity")).intValue());
+            }
+        }
+    }
+
     /**
      * 记录订单创建事件（Outbox：本地事务落库即可，不在这里发 MQ）
      * 后续由 EventRetryScheduler 独立发布器补发：
@@ -232,7 +281,7 @@ public class OrderServiceImpl implements OrderService {
     private void recordOrderEvent(Order order) {
         EventRecord record = new EventRecord();
         record.setOrderNo(order.getOrderNo());
-        record.setEventType("ORDER_CREATED");
+        record.setEventType(EVENT_ORDER_CREATED);
         try {
             Map<String, Object> data = new HashMap<>();
             data.put("orderNo", order.getOrderNo());
@@ -242,8 +291,9 @@ public class OrderServiceImpl implements OrderService {
             data.put("receiverName", order.getReceiverName());
             record.setEventData(objectMapper.writeValueAsString(data));
         } catch (Exception e) {
-            log.error("事件序列化失败", e);
-            return;
+            // 序列化失败必须抛异常回滚整个下单事务：宁可让订单不提交，也绝不能让
+            // "订单提交了、事件没有"出现——否则下游（积分/短信）永远收不到创建通知。
+            throw new IllegalStateException("订单事件序列化失败，orderNo=" + order.getOrderNo(), e);
         }
         record.setStatus("WAIT");
         record.setRetryCount(0);
@@ -251,6 +301,40 @@ public class OrderServiceImpl implements OrderService {
         record.setNextRetryTime(LocalDateTime.now());
         eventRecordMapper.insert(record);
         log.info("订单事件已落库，orderNo={}，等待独立发布器补发", order.getOrderNo());
+    }
+
+    /**
+     * 记录取消订单恢复库存的 Outbox 事件（STOCK_RESTORE）。
+     * 和"取消"同事务落库，本地提交后由 EventRetryScheduler 调 stock-service 补发，
+     * 每项带幂等键，调度器重试/超时都不会重复加库存。
+     */
+    private void recordStockRestoreEvent(String orderNo, List<OrderItem> items) {
+        EventRecord record = new EventRecord();
+        record.setOrderNo(orderNo);
+        record.setEventType(EVENT_STOCK_RESTORE);
+        try {
+            List<Map<String, Object>> itemData = items.stream().map(i -> {
+                Map<String, Object> m = new HashMap<>();
+                m.put("productId", i.getProductId());
+                m.put("quantity", i.getQuantity());
+                return m;
+            }).collect(Collectors.toList());
+            Map<String, Object> data = new HashMap<>();
+            data.put("orderNo", orderNo);
+            data.put("items", itemData);
+            record.setEventData(objectMapper.writeValueAsString(data));
+        } catch (Exception e) {
+            // 序列化失败必须抛异常回滚整个取消事务：宁可取消不生效（订单留在 WAIT_PAY，
+            // 用户还能再取消一次），也绝不能让"订单已取消、库存恢复事件没有"出现——
+            // 否则库存永久不还，后续也不会有人补发。
+            throw new IllegalStateException("库存恢复事件序列化失败，orderNo=" + orderNo, e);
+        }
+        record.setStatus("WAIT");
+        record.setRetryCount(0);
+        record.setMaxRetry(3);
+        record.setNextRetryTime(LocalDateTime.now());
+        eventRecordMapper.insert(record);
+        log.info("库存恢复事件已落库，orderNo={}，等待调度器补发", orderNo);
     }
 
     private OrderVO buildVO(Order order, List<OrderItem> items) {

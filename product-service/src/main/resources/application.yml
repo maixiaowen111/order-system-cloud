@@ -4,6 +4,8 @@ server:
 spring:
   application:
     name: product-service
+  profiles:
+    active: dev          # 开发默认；生产部署用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -46,6 +48,13 @@ mybatis-plus:
   global-config:
     db-config:
       id-type: auto
+
+# 生产密钥启动校验（非 dev 环境必须 export 这些环境变量，见 common 的 RequiredEnvValidator）
+app:
+  required-env:
+    secrets:
+      DB_PASSWORD: "123456"
+      DRUID_ADMIN_PASSWORD: "admin123"
 
 # Prometheus 监控端点
 management:

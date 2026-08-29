@@ -165,4 +165,24 @@ CREATE TABLE `t_message_process_record`  (
   INDEX `idx_order_no`(`order_no` ASC) USING BTREE
 ) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '消息处理记录表（消费端幂等标记）' ROW_FORMAT = Dynamic;
 
+-- ----------------------------
+-- Table structure for t_stock_operation  —  库存操作幂等表（防重复扣减/恢复）
+-- 唯一键(订单号, 商品ID, 操作) = 业务幂等键：
+--   · order-service 的 Feign 重试 / 调度器补发带上同一业务键，第二次命中直接回放，绝不再扣/再加
+--   · 扣减或恢复在 stock-service 本地事务里原子落库，和库存 UPDATE 同进同退
+-- ----------------------------
+DROP TABLE IF EXISTS `t_stock_operation`;
+CREATE TABLE `t_stock_operation`  (
+  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
+  `order_no` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '业务单号（订单号）',
+  `product_id` bigint NOT NULL COMMENT '商品ID',
+  `operation` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT 'DEDUCT-扣减 RESTORE-恢复',
+  `quantity` int NOT NULL COMMENT '操作数量',
+  `stock_after` int NULL DEFAULT NULL COMMENT '操作后的库存（回放用）',
+  `price` decimal(10, 2) NULL DEFAULT NULL COMMENT '扣减时返回的价格（回放用）',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  PRIMARY KEY (`id`) USING BTREE,
+  UNIQUE INDEX `uk_biz_key`(`order_no` ASC, `product_id` ASC, `operation` ASC) USING BTREE
+) ENGINE = InnoDB CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '库存操作幂等表' ROW_FORMAT = Dynamic;
+
 SET FOREIGN_KEY_CHECKS = 1;

@@ -1,8 +1,11 @@
 package com.example.order.config;
 
 import com.example.common.context.UserContext;
+import feign.Request;
 import feign.RequestInterceptor;
 import feign.RequestTemplate;
+import feign.RetryableException;
+import feign.Retryer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -10,8 +13,10 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.Collection;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Feign 服务间鉴权分离的验证（纯单元，不启动 Spring）：
@@ -84,6 +89,27 @@ class FeignConfigTest {
 
         assertThat(template.headers()).doesNotContainKey("Authorization");
     }
+
+    // ---------- 服务间调用超时重试（配合 stock-service 幂等键，重试安全） ----------
+
+    @Test
+    void feignRetryer_失败先退避重试_超过上限才抛给调用方() {
+        Retryer retryer = new FeignConfig("order-system-cloud-internal-key-2026").feignRetryer();
+        // FeignException 校验 request 不能为 null，构造一个占位请求
+        Request request = Request.create(Request.HttpMethod.GET, "http://stock-service",
+                Collections.emptyMap(), new byte[0], null);
+        RetryableException timeout =
+                new RetryableException(503, "read timeout", Request.HttpMethod.GET, null, request);
+
+        // 前两次失败：退避后继续重试，不立刻抛给业务（调用方还能再发一次）
+        retryer.continueOrPropagate(timeout);
+        retryer.continueOrPropagate(timeout);
+
+        // 第三次失败：超过 maxAttempts=3 → 把异常抛给调用方，绝不无限重试
+        assertThatThrownBy(() -> retryer.continueOrPropagate(timeout))
+                .isSameAs(timeout);
+    }
+
 
     private String first(Collection<String> values) {
         return values.iterator().next();
