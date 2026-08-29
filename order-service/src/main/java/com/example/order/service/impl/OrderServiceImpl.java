@@ -80,7 +80,7 @@ public class OrderServiceImpl implements OrderService {
         Long userId = UserContext.getUserId();
 
         // 0. 幂等键（可选）：同一 clientRequestId 只允许一个订单。
-        //    客户端网络重试/重复提交时，直接回放已创建的订单，不再扣库存/重复下单。
+        //    客户端网络重试/重复提交时，先校验请求内容与已有订单一致再回放——同键不同内容直接报参数冲突。
         //    并发竞态：两个同键请求同时越过预检查 → 各自远程扣库存 → 一个 insert 命中唯一键
         //    uk_client_request_id，另一个撞键抛 DuplicateKeyException → 走下方 catch 补偿回库存，
         //    客户端重试时预检查命中回放。唯一键是最终闸门，预检查只是挡掉常见重复。
@@ -90,6 +90,7 @@ public class OrderServiceImpl implements OrderService {
                     .eq(Order::getClientRequestId, clientRequestId));
             if (existing != null) {
                 checkOwner(existing);   // 幂等键也是资源：不能拿别人的键回放别人的订单
+                assertSameRequestContent(dto, existing);   // 同键不同内容 → 400 参数冲突
                 log.info("幂等命中（下单）：clientRequestId={} 已下单，回放订单 orderNo={}",
                         clientRequestId, existing.getOrderNo());
                 return buildVO(existing, loadItems(existing.getId()));
@@ -192,6 +193,53 @@ public class OrderServiceImpl implements OrderService {
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(OrderItem::getOrderId, orderId);
         return orderItemMapper.selectList(wrapper);
+    }
+
+    /**
+     * 幂等回放前的参数冲突校验：同 clientRequestId 的下单请求内容必须与已有订单一致，否则 400——
+     * 客户端不能拿同一个幂等键去下内容不同的单，否则回放会返回一份"和这次请求对不上"的订单。
+     * 收货信息逐字段比对（有一方没填就跳过，无法判断就不拦）；商品明细比对新请求购物车
+     * （合法重试的购物车已删、查不到 → 跳过，收货信息对得上就放行；换了商品 → 指纹不一致 → 报冲突）。
+     */
+    private void assertSameRequestContent(CreateOrderDTO dto, Order existing) {
+        compareReceiverField("收货人", dto.getReceiverName(), existing.getReceiverName());
+        compareReceiverField("收货电话", dto.getReceiverPhone(), existing.getReceiverPhone());
+        compareReceiverField("收货地址", dto.getReceiverAddress(), existing.getReceiverAddress());
+
+        List<Cart> cartList = cartMapper.selectBatchIds(dto.getCartIds());
+        if (CollectionUtils.isEmpty(cartList)) {
+            return;   // 合法重试：购物车已删，无法比对商品，收货信息对得上就放行
+        }
+        List<OrderItem> existingItems = loadItems(existing.getId());
+        if (CollectionUtils.isEmpty(existingItems)) {
+            return;   // 老订单无明细，无从比对
+        }
+        if (!itemFingerprint(cartList).equals(orderItemsFingerprint(existingItems))) {
+            throw new BusinessException(400,
+                    "clientRequestId 已用于不同的下单内容（商品不一致），请更换幂等键或核对参数");
+        }
+    }
+
+    private void compareReceiverField(String label, String dtoValue, String existingValue) {
+        if (dtoValue != null && existingValue != null && !dtoValue.equals(existingValue)) {
+            throw new BusinessException(400,
+                    "clientRequestId 已用于不同的下单内容（" + label + "不一致），请更换幂等键或核对参数");
+        }
+    }
+
+    /** 商品内容指纹：productId:quantity 排序后拼接，顺序无关地比对"买了什么、各多少" */
+    private String itemFingerprint(List<Cart> carts) {
+        return carts.stream()
+                .sorted(Comparator.comparing(Cart::getProductId))
+                .map(c -> c.getProductId() + ":" + c.getQuantity())
+                .collect(Collectors.joining(","));
+    }
+
+    private String orderItemsFingerprint(List<OrderItem> items) {
+        return items.stream()
+                .sorted(Comparator.comparing(OrderItem::getProductId))
+                .map(i -> i.getProductId() + ":" + i.getQuantity())
+                .collect(Collectors.joining(","));
     }
 
     @Override

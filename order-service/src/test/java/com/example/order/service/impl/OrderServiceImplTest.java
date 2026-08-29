@@ -402,6 +402,65 @@ class OrderServiceImplTest {
     }
 
     @Test
+    void 带幂等键_不同收货信息_400参数冲突() {
+        Order existing = orderOf5(1L, "PAID");   // 已有订单收货人=张小明
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of());
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("李四");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+        dto.setClientRequestId("req-123");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        // 同键不同内容：绝不静默回放，直接 400 参数冲突，且不碰库存
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        assertThat(((BusinessException) t).getMessage()).contains("收货人不一致");
+        verify(stockFeignClient, never()).deduct(any());
+    }
+
+    @Test
+    void 带幂等键_不同商品_400参数冲突() {
+        Order existing = orderOf5(1L, "PAID");
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(2);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));   // 已有订单：商品10×2
+        Cart cart = new Cart();
+        cart.setId(2L);
+        cart.setProductId(11L);
+        cart.setQuantity(1);
+        when(cartMapper.selectBatchIds(List.of(2L))).thenReturn(List.of(cart));   // 新请求：商品11×1
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(2L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+        dto.setClientRequestId("req-123");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        assertThat(((BusinessException) t).getMessage()).contains("商品不一致");
+        verify(stockFeignClient, never()).deduct(any());
+    }
+
+    @Test
     void 带幂等键正常下单_落库带该键() {
         when(orderMapper.selectOne(any())).thenReturn(null);   // 幂等键没命中 → 走正常下单
         Cart cart = new Cart();
