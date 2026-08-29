@@ -97,10 +97,20 @@ public class OrderServiceImpl implements OrderService {
             }
         }
 
-        // 1. 查出购物车
-        List<Cart> cartList = cartMapper.selectBatchIds(dto.getCartIds());
+        // 1. 查出购物车——必须全部属于当前用户。
+        //    cartId 是客户端传入的，不能只 selectBatchIds 查出来就用：那会拿到别人的购物车
+        //    记录来下单、并删掉对方的购物车（越权）。按 userId 过滤后数量对不上
+        //    （有 cartId 不存在或不属于自己）→ 直接 403，绝不拿部分记录继续下单。
+        List<Long> requestedCartIds = dto.getCartIds();
+        long distinctCartCount = requestedCartIds.stream().distinct().count();
+        List<Cart> cartList = cartMapper.selectList(new LambdaQueryWrapper<Cart>()
+                .eq(Cart::getUserId, userId)
+                .in(Cart::getId, requestedCartIds));
+        if (cartList.size() != distinctCartCount) {
+            throw new BusinessException(403, "部分购物车记录不存在或不属于当前用户");
+        }
 
-        // 2. 责任链校验
+        // 2. 责任链校验：cartNotEmpty → cartQuantity（1~999，防负数反向加库存）→ productStatus
         OrderValidateContext ctx = new OrderValidateContext();
         ctx.setCartList(cartList);
         orderValidateChain.validate(ctx);
@@ -158,6 +168,8 @@ public class OrderServiceImpl implements OrderService {
             order.setReceiverPhone(dto.getReceiverPhone());
             order.setReceiverAddress(dto.getReceiverAddress());
             order.setClientRequestId(clientRequestId);   // 可为 null（不带幂等键的旧客户端）
+            // 请求指纹：收货信息 + 商品明细落成不可变快照，幂等回放直接比它（不依赖购物车是否还在）
+            order.setRequestFingerprint(buildRequestFingerprint(dto, cartList));
             orderMapper.insert(order);
 
             for (OrderItem item : orderItems) {
@@ -206,10 +218,21 @@ public class OrderServiceImpl implements OrderService {
         compareReceiverField("收货电话", dto.getReceiverPhone(), existing.getReceiverPhone());
         compareReceiverField("收货地址", dto.getReceiverAddress(), existing.getReceiverAddress());
 
+        // 商品内容比对：优先比"创建时保存的请求指纹"——它是不可变快照，不依赖购物车是否还在。
         List<Cart> cartList = cartMapper.selectBatchIds(dto.getCartIds());
         if (CollectionUtils.isEmpty(cartList)) {
             return;   // 合法重试：购物车已删，无法比对商品，收货信息对得上就放行
         }
+        String storedFingerprint = existing.getRequestFingerprint();
+        if (storedFingerprint != null) {
+            // 有指纹：直接比对新请求算出的指纹。同 key 不同商品/数量/收货信息 → 400 参数冲突。
+            if (!buildRequestFingerprint(dto, cartList).equals(storedFingerprint)) {
+                throw new BusinessException(400,
+                        "clientRequestId 已用于不同的下单内容，请更换幂等键或核对参数");
+            }
+            return;
+        }
+        // 老订单（升级前创建）没有指纹：退回按订单明细比对，兼容历史数据。
         List<OrderItem> existingItems = loadItems(existing.getId());
         if (CollectionUtils.isEmpty(existingItems)) {
             return;   // 老订单无明细，无从比对
@@ -217,6 +240,24 @@ public class OrderServiceImpl implements OrderService {
         if (!itemFingerprint(cartList).equals(orderItemsFingerprint(existingItems))) {
             throw new BusinessException(400,
                     "clientRequestId 已用于不同的下单内容（商品不一致），请更换幂等键或核对参数");
+        }
+    }
+
+    /**
+     * 下单请求指纹：收货信息 + 商品明细（productId:quantity 排序拼接）合并成一份 JSON 快照。
+     * 创建订单时落库，幂等回放时直接比对新请求算出的指纹——这份快照在创建时固定，
+     * 不依赖购物车是否还在（下单成功后购物车已被删）。
+     */
+    private String buildRequestFingerprint(CreateOrderDTO dto, List<Cart> cartList) {
+        try {
+            Map<String, Object> fp = new LinkedHashMap<>();
+            fp.put("receiverName", dto.getReceiverName());
+            fp.put("receiverPhone", dto.getReceiverPhone());
+            fp.put("receiverAddress", dto.getReceiverAddress());
+            fp.put("items", itemFingerprint(cartList));
+            return objectMapper.writeValueAsString(fp);
+        } catch (Exception e) {
+            throw new RuntimeException("下单请求指纹序列化失败", e);
         }
     }
 

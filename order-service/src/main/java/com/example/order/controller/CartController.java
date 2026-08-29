@@ -5,6 +5,7 @@ import com.example.order.dto.AddCartDTO;
 import com.example.order.service.CartService;
 import com.example.order.vo.CartVO;
 import lombok.RequiredArgsConstructor;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -17,7 +18,7 @@ public class CartController {
     private final CartService cartService;
 
     @PostMapping
-    public Result<Void> add(@RequestBody AddCartDTO dto) {
+    public Result<Void> add(@Validated @RequestBody AddCartDTO dto) {
         cartService.add(dto);
         return Result.success();
     }

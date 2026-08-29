@@ -13,6 +13,9 @@ import com.example.order.mapper.EventRecordMapper;
 import com.example.order.mapper.OrderItemMapper;
 import com.example.order.mapper.OrderMapper;
 import com.example.order.validate.OrderValidateHandler;
+import com.example.order.validate.handler.CartNotEmptyHandler;
+import com.example.order.validate.handler.CartQuantityHandler;
+import com.example.order.validate.handler.ProductStatusHandler;
 import com.example.order.vo.OrderVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
@@ -21,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -30,6 +34,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -219,7 +225,7 @@ class OrderServiceImplTest {
         cart.setUserId(5L);
         cart.setProductId(10L);
         cart.setQuantity(2);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
         when(stockFeignClient.deduct(any()))
@@ -252,7 +258,7 @@ class OrderServiceImplTest {
         bad.setUserId(5L);
         bad.setProductId(20L);
         bad.setQuantity(1);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(ok, bad));
+        when(cartMapper.selectList(any())).thenReturn(List.of(ok, bad));
         // 商品 10 扣成功；商品 20 库存不足（扣减抛业务异常）
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
@@ -285,7 +291,7 @@ class OrderServiceImplTest {
         cart.setUserId(5L);
         cart.setProductId(10L);
         cart.setQuantity(2);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
         when(stockFeignClient.deduct(any()))
@@ -313,7 +319,7 @@ class OrderServiceImplTest {
         cart.setUserId(5L);
         cart.setProductId(10L);
         cart.setQuantity(2);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
         when(stockFeignClient.deduct(any()))
@@ -323,7 +329,11 @@ class OrderServiceImplTest {
         UserContext.set(5L, "a", "USER");
 
         ObjectMapper failing = mock(ObjectMapper.class);
-        when(failing.writeValueAsString(any())).thenThrow(new RuntimeException("boom"));
+        // doThrow/doReturn 语法：stub 时不触发方法调用，避免 any() 占位调用打到第一条 thenThrow。
+        // 注册顺序：any() 在前、LinkedHashMap 在后 → 指纹序列化（LinkedHashMap）命中后者返回 {}，
+        // 事件序列化（HashMap）只命中前者抛异常——测的确实是"事件序列化失败"这条路径。
+        doThrow(new RuntimeException("boom")).when(failing).writeValueAsString(any());
+        doReturn("{}").when(failing).writeValueAsString(any(LinkedHashMap.class));
         service = serviceWith(failing);
 
         CreateOrderDTO dto = new CreateOrderDTO();
@@ -468,7 +478,7 @@ class OrderServiceImplTest {
         cart.setUserId(5L);
         cart.setProductId(10L);
         cart.setQuantity(2);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
         when(stockFeignClient.deduct(any()))
@@ -496,7 +506,7 @@ class OrderServiceImplTest {
         cart.setUserId(5L);
         cart.setProductId(10L);
         cart.setQuantity(2);
-        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
         when(productFeignClient.detail(10L))
                 .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
         when(stockFeignClient.deduct(any()))
@@ -520,5 +530,293 @@ class OrderServiceImplTest {
                         && Integer.valueOf(2).equals(body.get("quantity"))));
         // 输家没落库：客户端拿同 key 重试时，预检查会命中赢家的订单回放
         verify(orderMapper, never()).updateById(any());
+    }
+
+    // ---------- 下单购物车越权：cartId 必须全部属于当前用户 ----------
+
+    @Test
+    void 下单_购物车属于别人_403_不扣远程库存不落单() {
+        // 用户 5 下单，但 cartId=1 属于别人 → 按 userId 过滤后查不到 → 403
+        when(cartMapper.selectList(any())).thenReturn(List.of());
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(403);
+        // 越权直接拦下：不扣远程库存、不落单、不删任何购物车
+        verify(stockFeignClient, never()).deduct(any());
+        verify(orderMapper, never()).insert(any());
+        verify(cartMapper, never()).deleteBatchIds(any());
+    }
+
+    @Test
+    void 下单_混合自己与别人的购物车_403() {
+        // 用户 5 请求 [1,2]：1 是自己的，2 是别人的 → 按 userId 过滤只查到 1 条 → 403
+        Cart mine = new Cart();
+        mine.setId(1L);
+        mine.setUserId(5L);
+        mine.setProductId(10L);
+        mine.setQuantity(2);
+        when(cartMapper.selectList(any())).thenReturn(List.of(mine));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L, 2L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(403);
+        // 绝不拿"属于自己的那部分"继续下单
+        verify(stockFeignClient, never()).deduct(any());
+        verify(orderMapper, never()).insert(any());
+        verify(cartMapper, never()).deleteBatchIds(any());
+    }
+
+    @Test
+    void 下单_购物车id不存在_403() {
+        when(cartMapper.selectList(any())).thenReturn(List.of());
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(999L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(403);
+        verify(stockFeignClient, never()).deduct(any());
+        verify(orderMapper, never()).insert(any());
+        verify(cartMapper, never()).deleteBatchIds(any());
+    }
+
+    // ---------- 下单数量二次校验：非法数量被责任链拦下，绝不进库存公式 ----------
+
+    @Test
+    void 下单_购物车数量负数_责任链拦下_不扣库存不落单() {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(-5);
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
+        // 组装真实责任链：cartNotEmpty → cartQuantity → productStatus（productStatus 用 mock Feign）
+        CartNotEmptyHandler h1 = new CartNotEmptyHandler();
+        CartQuantityHandler h2 = new CartQuantityHandler();
+        ProductStatusHandler h3 = new ProductStatusHandler(productFeignClient);
+        h1.setNext(h2).setNext(h3);
+        service = new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
+                stockFeignClient, productFeignClient, eventRecordMapper,
+                new ObjectMapper(), h1, compensationService);
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        // 数量非法在扣远程库存之前被责任链拦下
+        verify(stockFeignClient, never()).deduct(any());
+        verify(orderMapper, never()).insert(any());
+    }
+
+    @Test
+    void 下单_购物车数量超上限_责任链拦下() {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(1000);
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
+        CartNotEmptyHandler h1 = new CartNotEmptyHandler();
+        CartQuantityHandler h2 = new CartQuantityHandler();
+        ProductStatusHandler h3 = new ProductStatusHandler(productFeignClient);
+        h1.setNext(h2).setNext(h3);
+        service = new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
+                stockFeignClient, productFeignClient, eventRecordMapper,
+                new ObjectMapper(), h1, compensationService);
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        verify(stockFeignClient, never()).deduct(any());
+    }
+
+    // ---------- 请求指纹：同键比对不依赖购物车是否还在 ----------
+
+    @Test
+    void 下单成功_落库带请求指纹() {
+        when(orderMapper.selectOne(any())).thenReturn(null);
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any())).thenReturn(1);
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+
+        service.create(dto);
+
+        verify(orderMapper).insert(argThat(o ->
+                o.getRequestFingerprint() != null
+                        && o.getRequestFingerprint().contains("\"receiverName\":\"张小明\"")
+                        && o.getRequestFingerprint().contains("\"items\":\"10:2\"")));
+    }
+
+    @Test
+    void 同幂等键_指纹一致_回放() {
+        Order existing = orderOf5(1L, "PAID");
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海市浦东新区张江高科技园区");
+        existing.setRequestFingerprint("{\"receiverName\":\"张小明\",\"receiverPhone\":\"13800138000\",\"receiverAddress\":\"上海市浦东新区张江高科技园区\",\"items\":\"10:2\"}");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(2);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(List.of(1L))).thenReturn(List.of(cart));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海市浦东新区张江高科技园区");
+        dto.setClientRequestId("req-123");
+
+        OrderVO vo = service.create(dto);
+
+        assertThat(vo.getOrderNo()).isEqualTo("NO1");
+    }
+
+    @Test
+    void 同幂等键_指纹不同_换商品_400() {
+        Order existing = orderOf5(1L, "PAID");
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海");
+        existing.setRequestFingerprint("{\"receiverName\":\"张小明\",\"receiverPhone\":\"13800138000\",\"receiverAddress\":\"上海\",\"items\":\"10:2\"}");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        Cart cart = new Cart();
+        cart.setId(2L);
+        cart.setProductId(11L);
+        cart.setQuantity(1);
+        when(cartMapper.selectBatchIds(List.of(2L))).thenReturn(List.of(cart));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(2L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+        dto.setClientRequestId("req-123");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        assertThat(((BusinessException) t).getMessage()).contains("不同的下单内容");
+    }
+
+    @Test
+    void 同幂等键_指纹不同_换数量_400() {
+        Order existing = orderOf5(1L, "PAID");
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海");
+        existing.setRequestFingerprint("{\"receiverName\":\"张小明\",\"receiverPhone\":\"13800138000\",\"receiverAddress\":\"上海\",\"items\":\"10:2\"}");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setProductId(10L);
+        cart.setQuantity(3);   // 同商品但数量从 2 变 3
+        when(cartMapper.selectBatchIds(List.of(1L))).thenReturn(List.of(cart));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+        dto.setClientRequestId("req-123");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(t).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        assertThat(((BusinessException) t).getMessage()).contains("不同的下单内容");
+    }
+
+    @Test
+    void 同幂等键_首次下单后购物车已删_重试正常回放() {
+        // 首次下单成功后购物车已被删，重试查不到购物车——指纹是创建时落库的不可变快照，
+        // 即使购物车没了也不影响内容一致性判断（收货信息对得上 + 有指纹即可放行）。
+        Order existing = orderOf5(1L, "PAID");
+        existing.setReceiverName("张小明");
+        existing.setReceiverPhone("13800138000");
+        existing.setReceiverAddress("上海");
+        existing.setRequestFingerprint("{\"receiverName\":\"张小明\",\"receiverPhone\":\"13800138000\",\"receiverAddress\":\"上海\",\"items\":\"10:2\"}");
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(2);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        when(cartMapper.selectBatchIds(List.of(1L))).thenReturn(List.of());   // 购物车已删
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setReceiverName("张小明");
+        dto.setReceiverPhone("13800138000");
+        dto.setReceiverAddress("上海");
+        dto.setClientRequestId("req-123");
+
+        OrderVO vo = service.create(dto);
+
+        assertThat(vo.getOrderNo()).isEqualTo("NO1");
+        verify(stockFeignClient, never()).deduct(any());
+        verify(orderMapper, never()).insert(any());
     }
 }
