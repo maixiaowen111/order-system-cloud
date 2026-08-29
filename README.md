@@ -124,12 +124,16 @@ OrderService.create()
       └── 2. 事务内只写 t_event_record（WAIT 状态）——不发 MQ
             │
             └── 3. 独立发布器 EventRetryScheduler（每 5s 扫一次）
-                   ├── 条件抢占：UPDATE ... SET status='SENDING'
+                   ├── 条件抢占：UPDATE ... SET status='SENDING',
+                   │        claim_owner='order-xxx', claimed_at=NOW()
                    │        WHERE id=? AND status='WAIT'（影响行数=0 → 已被别的实例抢走，跳过）
                    ├── 抢占成功才发 MQ → 成功 → 标记 SUCCESS
                    │                 → 失败 → retryCount+1（退避递增）
                    │                    超过 maxRetry → 标记 FAIL（死信）
-                   └── reclaimStuck：SENDING 且超 10min 的"发送中僵尸" → 回 WAIT 重新补发
+                   └── reclaimStuck：SENDING 且 claimed_at 超 10min 的"发送中僵尸"
+                        → 回 WAIT 并清掉 claim_owner 重新补发
+                        （判定基准是领取时间 claimed_at，不是 next_retry_time——
+                         排了队才领走的在途事件不会被误回收重复补发）
 ```
 
 ```
@@ -385,10 +389,10 @@ CREATE INDEX idx_status_next_retry ON t_event_record(status, next_retry_time);
 
 | 表 | 索引 | 覆盖查询 |
 |------|------|---------|
-| `t_order` | `uk_order_no` + `idx_user_id` + `idx_status` | 按订单号查、按用户查我的订单、按状态筛选 |
+| `t_order` | `uk_order_no` + `uk_client_request_id` + `idx_user_id` + `idx_status` | 按订单号查、clientRequestId 幂等回放、按用户查我的订单、按状态筛选 |
 | `t_order_item` | `idx_order_id` + `idx_order_no` + `idx_product_id` | 按订单查详情、按商品反查订单 |
 | `t_product` | `idx_status` | 上架商品列表 |
-| `t_event_record` | `idx_status_next_retry`（复合索引） | 定时补发 `WHERE status='WAIT' AND next_retry_time<=NOW()` |
+| `t_event_record` | `idx_status_next_retry` + `idx_status_claimed_at`（复合索引） | 定时补发 `WHERE status='WAIT' AND next_retry_time<=NOW()`；回收僵尸 `WHERE status='SENDING' AND claimed_at<?` |
 | `t_message` | `uk_order_type`（唯一索引） + `idx_user` | 幂等防重 + 用户消息列表 |
 | `t_message_process_record` | `uk_msg_id`（唯一索引） | 消费前置检查 `WHERE msg_id=?` |
 
@@ -545,16 +549,22 @@ docker-compose down
 **② 幂等键防重复：`t_stock_operation` 唯一键 (order_no, product_id, operation)**
 扣减/恢复先 `insertClaim` 抢占该键——撞唯一键（DuplicateKeyException）说明这个业务操作已处理过：扣减回放已记录的价格、恢复直接跳过，绝不再扣/再加。这是 Feign 重试、调度器补发的兜底：**超时重试不会双扣/双还**。
 
+> ✅ **实测结论（Testcontainers 真 MySQL，`mvn -P it test` 可复跑）**：DuplicateKeyException 在单个 `@Transactional` 方法**内部**被 catch 时，不会触发 `UnexpectedRollbackException`——异常没穿过事务拦截器边界，事务照常提交。第二个同键扣减回放成功、库存不变，恢复幂等跳过（3 个集成测试锁定该行为）。`UnexpectedRollbackException` 只出现在"内层 `@Transactional(REQUIRED)` 抛异常被外层 catch"或 JPA/Hibernate 场景。
+
 **③ 远程操作与本地事务的解耦**
 - **下单**：先生成订单号当幂等键，逐商品远程扣减（不在本地事务里）；本地落库失败时，把"已成功扣减的项"按幂等键补偿还回去（`compensateDeducts`）。
 - **取消**：抢到取消权后**不同步**远程还库存（远程超时会卡住本地事务、回滚还会撤掉"已取消"状态），而是写一条 `STOCK_RESTORE` 的 Outbox 事件，与取消同事务落库，由 `EventRetryScheduler` 独立补发。Feign 配了超时重试（`Retryer.Default(100,1000,3)`），配合幂等键，重试变成无害回放。
 
+**④ 下单幂等：`clientRequestId` 防网络重试重复下单**
+创建订单支持可选 `clientRequestId`（客户端幂等键）：同一键只落一个订单。`t_order` 加 `uk_client_request_id` 唯一索引（MySQL 允许多个 NULL → 旧客户端不带键不受影响）。请求先预检查回放已有订单（并校验归属，防拿别人的键回放别人的单）；并发竞态下两个同键请求都越过预检查 → 各自远程扣库存 → 一个 insert 命中唯一键，另一个撞 `DuplicateKeyException` → 走补偿还库存。**唯一键是最终闸门，预检查挡掉常见重复。**
+
 ## 测试
 
-纯 Mockito 单元测试，mock 掉 Redis / Feign 等外部依赖，任何机器都能跑绿：
+纯 Mockito 单元测试，mock 掉 Redis / Feign 等外部依赖，任何机器都能跑绿；另有 Testcontainers 真 MySQL 集成测试（`-P it` 启动，需 Docker）：
 
 ```bash
-mvn test   # 47 个用例：鉴权 / 库存并发防超卖 / 幂等重放 / 下单补偿 / 取消 Outbox / 调度器补发 / 生产密钥校验
+mvn test          # 70 个用例：鉴权 / 库存并发防超卖 / 幂等重放 / 下单补偿 / 取消 Outbox / 调度器补发 / 库存参数校验 / 下单幂等 clientRequestId / 生产密钥校验
+mvn -P it test    # 再跑 3 个真 MySQL 集成测试（Testcontainers，验证幂等回放不触发 UnexpectedRollbackException）
 ```
 
-核心场景：20 线程抢 10 件库存只有 10 个成功、绝不超过库存；同键重复扣减/恢复回放不双扣双还；下单落库失败补偿已扣库存；取消只写 STOCK_RESTORE 事件不同步远程调；调度器超时退回 WAIT 重试、且重试不双还。
+核心场景：20 线程抢 10 件库存只有 10 个成功、绝不超过库存；同键重复扣减/恢复回放不双扣双还；下单落库失败补偿已扣库存；取消只写 STOCK_RESTORE 事件不同步远程调；调度器超时退回 WAIT 重试、且重试不双还；库存接口 quantity/productId/orderNo 缺参/非数字/0/负数/超长全部 400；带 clientRequestId 重复下单回放已有订单且不碰库存；真 MySQL 下同键重复扣减第二次回放不抛 UnexpectedRollbackException。

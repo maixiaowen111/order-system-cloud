@@ -51,6 +51,8 @@ import java.util.stream.Collectors;
  *     和取消同事务落库，交给 EventRetryScheduler 独立补发，带幂等键防重复还。
  *   · stock-service 端：原子 UPDATE + (orderNo, productId, operation) 幂等键，
  *     保证 Feign 重试/调度器补发绝不双扣/双还。
+ *   · create 支持可选 clientRequestId（客户端幂等键）：同一键只落一个订单，
+ *     网络重试/重复提交直接回放已有订单，防重复下单（唯一索引 + 预检查回放双保险）。
  */
 @Slf4j
 @Service
@@ -76,6 +78,23 @@ public class OrderServiceImpl implements OrderService {
     @Transactional(rollbackFor = Exception.class)
     public OrderVO create(CreateOrderDTO dto) {
         Long userId = UserContext.getUserId();
+
+        // 0. 幂等键（可选）：同一 clientRequestId 只允许一个订单。
+        //    客户端网络重试/重复提交时，直接回放已创建的订单，不再扣库存/重复下单。
+        //    并发竞态：两个同键请求同时越过预检查 → 各自远程扣库存 → 一个 insert 命中唯一键
+        //    uk_client_request_id，另一个撞键抛 DuplicateKeyException → 走下方 catch 补偿回库存，
+        //    客户端重试时预检查命中回放。唯一键是最终闸门，预检查只是挡掉常见重复。
+        String clientRequestId = dto.getClientRequestId();
+        if (clientRequestId != null && !clientRequestId.isBlank()) {
+            Order existing = orderMapper.selectOne(new LambdaQueryWrapper<Order>()
+                    .eq(Order::getClientRequestId, clientRequestId));
+            if (existing != null) {
+                checkOwner(existing);   // 幂等键也是资源：不能拿别人的键回放别人的订单
+                log.info("幂等命中（下单）：clientRequestId={} 已下单，回放订单 orderNo={}",
+                        clientRequestId, existing.getOrderNo());
+                return buildVO(existing, loadItems(existing.getId()));
+            }
+        }
 
         // 1. 查出购物车
         List<Cart> cartList = cartMapper.selectBatchIds(dto.getCartIds());
@@ -137,6 +156,7 @@ public class OrderServiceImpl implements OrderService {
             order.setReceiverName(dto.getReceiverName());
             order.setReceiverPhone(dto.getReceiverPhone());
             order.setReceiverAddress(dto.getReceiverAddress());
+            order.setClientRequestId(clientRequestId);   // 可为 null（不带幂等键的旧客户端）
             orderMapper.insert(order);
 
             for (OrderItem item : orderItems) {
@@ -164,9 +184,14 @@ public class OrderServiceImpl implements OrderService {
         Order order = orderMapper.selectById(id);
         if (order == null) throw new BusinessException(404, "订单不存在");
         checkOwner(order);   // 订单含收件人姓名/电话/地址，绝不能给非本人看
+        return buildVO(order, loadItems(id));
+    }
+
+    /** 查订单明细（幂等回放和 detail 共用） */
+    private List<OrderItem> loadItems(Long orderId) {
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(OrderItem::getOrderId, id);
-        return buildVO(order, orderItemMapper.selectList(wrapper));
+        wrapper.eq(OrderItem::getOrderId, orderId);
+        return orderItemMapper.selectList(wrapper);
     }
 
     @Override

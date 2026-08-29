@@ -13,6 +13,7 @@ import com.example.order.mapper.EventRecordMapper;
 import com.example.order.mapper.OrderItemMapper;
 import com.example.order.mapper.OrderMapper;
 import com.example.order.validate.OrderValidateHandler;
+import com.example.order.vo.OrderVO;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -357,5 +358,70 @@ class OrderServiceImplTest {
         // （宁可取消不生效让用户重试，也绝不能让"订单已取消、库存恢复事件没有"）
         verify(eventRecordMapper, never()).insert(any());
         verify(stockFeignClient, never()).restore(any());
+    }
+
+    // ---------- 幂等下单：clientRequestId 防网络重试重复下单 ----------
+
+    @Test
+    void 带幂等键重复请求_回放已有订单_不扣库存不删购物车() {
+        Order existing = orderOf5(1L, "PAID");   // orderNo="NO1"
+        when(orderMapper.selectOne(any())).thenReturn(existing);
+        OrderItem item = new OrderItem();
+        item.setProductId(10L);
+        item.setQuantity(2);
+        when(orderItemMapper.selectList(any())).thenReturn(List.of(item));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setClientRequestId("req-123");
+
+        OrderVO vo = service.create(dto);
+
+        assertThat(vo.getOrderNo()).isEqualTo("NO1");   // 回放已有订单，不是新单号
+        // 关键：幂等命中绝不再碰库存、不删购物车、不再落库
+        verify(stockFeignClient, never()).deduct(any());
+        verify(cartMapper, never()).deleteBatchIds(any());
+        verify(orderMapper, never()).insert(any());
+    }
+
+    @Test
+    void 幂等回放_不是本人订单_403() {
+        when(orderMapper.selectOne(any())).thenReturn(orderOf5(1L, "PAID"));   // 订单属用户 5
+        UserContext.set(99L, "b", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setClientRequestId("req-123");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        assertThat(((BusinessException) t).getCode()).isEqualTo(403);
+        verify(stockFeignClient, never()).deduct(any());
+    }
+
+    @Test
+    void 带幂等键正常下单_落库带该键() {
+        when(orderMapper.selectOne(any())).thenReturn(null);   // 幂等键没命中 → 走正常下单
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any())).thenReturn(1);
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setClientRequestId("req-123");
+
+        service.create(dto);
+
+        verify(orderMapper).insert(argThat(o -> "req-123".equals(o.getClientRequestId())));
     }
 }

@@ -19,6 +19,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 事件重试调度器 — 独立的 Outbox 发布器，定时扫描待发送事件，按类型补发：
@@ -51,6 +52,13 @@ public class EventRetryScheduler {
     private final StockFeignClient stockFeignClient;
     private final ObjectMapper objectMapper;
 
+    /**
+     * 本实例的发送者标识：claim 事件时写进 claim_owner，崩溃后靠它排查/回收。
+     * 刻意用非 final 内联字段——它不参与 @RequiredArgsConstructor 的 4 参构造，
+     * 每实例一个，重启换新，保证多实例 claim 互不冒充。
+     */
+    private String claimOwner = "order-" + UUID.randomUUID().toString().substring(0, 8);
+
     @Scheduled(fixedDelay = 5000)
     public void scanAndRetry() {
         // 0. 回收崩溃实例遗留的 SENDING 僵尸，重新进入待发送池
@@ -66,7 +74,7 @@ public class EventRetryScheduler {
         log.info("[补发] 扫描到 {} 条待发送事件", list.size());
         for (EventRecord record : list) {
             // 1. 条件抢占：只有仍 WAIT 的才轮到本次发送（防多实例重复发送）
-            int claimed = eventRecordMapper.claimForSend(record.getId());
+            int claimed = eventRecordMapper.claimForSend(record.getId(), claimOwner);
             if (claimed == 0) {
                 log.info("[补发] 事件已被其他实例领取，跳过 id={}", record.getId());
                 continue;

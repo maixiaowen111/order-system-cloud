@@ -56,6 +56,19 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-registry-prometheus</artifactId>
         </dependency>
+        <!-- Testcontainers：真实 MySQL 集成测试（StockServiceItTest，-P it 才跑） -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>mysql</artifactId>
+            <version>1.21.4</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>1.21.4</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -66,4 +79,32 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- 真实 MySQL 集成测试：mvn -P it test。
+             测试类用 @EnabledIfSystemProperty(named="it") 自我门控——
+             默认 mvn test 该属性不存在 → 测试跳过（不进 CI/日常构建）；
+             -P it 时通过 systemPropertyVariables 注入 it=true → 才起 Testcontainers。
+             用系统属性门控而非 surefire 的 groups/excludedGroups：避免 profile 与基础配置
+             合并时排除列表清不掉、集成测试被同时包含又排除的坑。 -->
+        <profile>
+            <id>it</id>
+            <properties>
+                <it.enabled>true</it.enabled>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <it>${it.enabled}</it>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

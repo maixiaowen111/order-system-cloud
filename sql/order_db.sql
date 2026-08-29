@@ -82,11 +82,13 @@ CREATE TABLE `t_order`  (
   `receiver_name` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '收货人',
   `receiver_phone` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '收货电话',
   `receiver_address` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '收货地址',
+  `client_request_id` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '客户端幂等键（网络重试防重复下单，唯一索引允许多个NULL）',
   `deleted` tinyint NOT NULL DEFAULT 0 COMMENT '逻辑删除',
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE INDEX `uk_order_no`(`order_no` ASC) USING BTREE,
+  UNIQUE INDEX `uk_client_request_id`(`client_request_id` ASC) USING BTREE,
   INDEX `idx_user_id`(`user_id` ASC) USING BTREE,
   INDEX `idx_status`(`status` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 21 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '订单表' ROW_FORMAT = Dynamic;
@@ -120,7 +122,9 @@ CREATE TABLE `t_event_record`  (
   `order_no` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '关联订单号',
   `event_type` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT '事件类型',
   `event_data` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL COMMENT '事件数据（JSON）',
-  `status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'WAIT' COMMENT 'WAIT-待发送 SUCCESS-成功 FAIL-超过重试上限',
+  `status` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL DEFAULT 'WAIT' COMMENT 'WAIT-待发送 SENDING-发送中 SUCCESS-成功 FAIL-超过重试上限',
+  `claim_owner` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NULL DEFAULT NULL COMMENT '领取发送权的实例标识（谁在发，崩溃排查/回收依据）',
+  `claimed_at` datetime NULL DEFAULT NULL COMMENT '领取时间（SENDING 僵尸判定依据：在途超时才回收）',
   `retry_count` int NOT NULL DEFAULT 0 COMMENT '已重试次数',
   `max_retry` int NOT NULL DEFAULT 3 COMMENT '最大重试次数',
   `next_retry_time` datetime NULL DEFAULT NULL COMMENT '下次重试时间',
@@ -129,7 +133,8 @@ CREATE TABLE `t_event_record`  (
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`) USING BTREE,
   INDEX `idx_order_no`(`order_no` ASC) USING BTREE,
-  INDEX `idx_status_next_retry`(`status` ASC, `next_retry_time` ASC) USING BTREE
+  INDEX `idx_status_next_retry`(`status` ASC, `next_retry_time` ASC) USING BTREE,
+  INDEX `idx_status_claimed_at`(`status` ASC, `claimed_at` ASC) USING BTREE
 ) ENGINE = InnoDB AUTO_INCREMENT = 10 CHARACTER SET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '本地事件记录表（MQ发送失败兜底）' ROW_FORMAT = Dynamic;
 
 -- ----------------------------

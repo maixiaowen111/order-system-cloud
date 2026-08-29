@@ -18,8 +18,12 @@ public class EventRecord {
     private String eventType;
     /** JSON 格式的事件数据 */
     private String eventData;
-    /** WAIT / SUCCESS / FAIL */
+    /** WAIT / SENDING / SUCCESS / FAIL */
     private String status;
+    /** 领取发送权的实例标识（多实例部署时标记"谁在发"，崩溃回收依据之一） */
+    private String claimOwner;
+    /** 领取时间：SENDING 僵尸判定用它（在途事件被误回收的修复点） */
+    private LocalDateTime claimedAt;
     private Integer retryCount;
     private Integer maxRetry;
     private LocalDateTime nextRetryTime;
