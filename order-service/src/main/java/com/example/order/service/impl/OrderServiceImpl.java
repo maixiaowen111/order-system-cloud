@@ -17,15 +17,11 @@ import com.example.order.entity.Cart;
 import com.example.order.mapper.EventRecordMapper;
 import com.example.order.mapper.OrderItemMapper;
 import com.example.order.mapper.OrderMapper;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.example.order.service.OrderService;
 import com.example.order.vo.OrderVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.rocketmq.spring.core.RocketMQTemplate;
-import org.springframework.messaging.Message;
-import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.CollectionUtils;
@@ -55,7 +51,6 @@ public class OrderServiceImpl implements OrderService {
     private final CartMapper cartMapper;
     private final StockFeignClient stockFeignClient;
     private final ProductFeignClient productFeignClient;
-    private final RocketMQTemplate rocketMQTemplate;
     private final EventRecordMapper eventRecordMapper;
     private final ObjectMapper objectMapper;
     private final OrderValidateHandler orderValidateChain;
@@ -139,8 +134,11 @@ public class OrderServiceImpl implements OrderService {
 
         log.info("订单创建成功，orderNo={}, totalAmount={}", orderNo, totalAmount);
 
-        // 7. 发 MQ 消息 — 异步处理积分/短信/通知
-        sendOrderEvent(order);
+        // 7. 记录事件（Outbox 模式）— 只在本地事务落库，不在这里发 MQ
+        //    为什么不在事务里同步发：万一发出去后事务又回滚，消费者就处理了一条
+        //    不存在的订单（幻读消息）。落库后由 EventRetryScheduler 独立发布，
+        //    事务提交了它才发，天然对齐"订单在库、事件才发"。
+        recordOrderEvent(order);
 
         return buildVO(order, orderItems);
     }
@@ -150,6 +148,7 @@ public class OrderServiceImpl implements OrderService {
     public OrderVO detail(Long id) {
         Order order = orderMapper.selectById(id);
         if (order == null) throw new BusinessException(404, "订单不存在");
+        checkOwner(order);   // 订单含收件人姓名/电话/地址，绝不能给非本人看
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(OrderItem::getOrderId, id);
         return buildVO(order, orderItemMapper.selectList(wrapper));
@@ -171,18 +170,30 @@ public class OrderServiceImpl implements OrderService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void pay(Long orderId) {
-        Order order = validateOrder(orderId, "WAIT_PAY");
-        order.setStatus("PAID");
-        orderMapper.updateById(order);
+        Order order = requireOrder(orderId);
+        checkOwner(order);
+        // 条件更新：只有 WAIT_PAY 才置 PAID（返回影响行数当闸门）
+        // 并发下两个请求同时支付，只有一个命中；另一个拿到 0，说明状态已被改走 → 拦下
+        int affected = orderMapper.markPaid(orderId);
+        if (affected == 0) {
+            throw new BusinessException(400, "订单状态不允许支付，当前：" + order.getStatus());
+        }
         log.info("订单支付成功，orderNo={}", order.getOrderNo());
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void cancel(Long orderId) {
-        Order order = validateOrder(orderId, "WAIT_PAY");
+        Order order = requireOrder(orderId);
+        checkOwner(order);
+        // 条件更新抢占取消权：只有仍 WAIT_PAY 的才轮到本次取消（防止并发重复取消）
+        int affected = orderMapper.markCancelled(orderId);
+        if (affected == 0) {
+            throw new BusinessException(400, "订单状态不允许取消，当前：" + order.getStatus());
+        }
 
-        // 恢复库存：通过 Feign 调用 stock-service
+        // 抢到取消权才恢复库存——绝不让两个并发取消各恢复一次
+        // （恢复是加操作，重复执行会把库存凭空加回去）
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(OrderItem::getOrderId, orderId);
         for (OrderItem item : orderItemMapper.selectList(wrapper)) {
@@ -191,24 +202,34 @@ public class OrderServiceImpl implements OrderService {
             body.put("quantity", item.getQuantity());
             stockFeignClient.restore(body);
         }
-
-        order.setStatus("CANCELLED");
-        orderMapper.updateById(order);
         log.info("订单已取消，orderNo={}", order.getOrderNo());
     }
 
-    private Order validateOrder(Long orderId, String expectedStatus) {
+    /** 订单不存在 → 404 */
+    private Order requireOrder(Long orderId) {
         Order order = orderMapper.selectById(orderId);
         if (order == null) throw new BusinessException(404, "订单不存在");
-        if (!expectedStatus.equals(order.getStatus())) {
-            throw new BusinessException(400, "订单状态不允许此操作，当前：" + order.getStatus());
-        }
         return order;
     }
 
-    /** 发送订单创建事件到 MQ — 先落库再发送，保证不丢 */
-    private void sendOrderEvent(Order order) {
-        // 1. 先落库（和订单同事务，不会丢）
+    /** 订单归属校验：只有订单主人能操作/查看（订单含收件人信息，绝不能给别人碰） */
+    private void checkOwner(Order order) {
+        Long current = UserContext.getUserId();
+        if (current == null) {
+            throw new BusinessException(401, "缺少用户身份");
+        }
+        if (!current.equals(order.getUserId())) {
+            throw new BusinessException(403, "无权访问该订单");
+        }
+    }
+
+    /**
+     * 记录订单创建事件（Outbox：本地事务落库即可，不在这里发 MQ）
+     * 后续由 EventRetryScheduler 独立发布器补发：
+     *   拿 WAIT 记录 → 条件抢占 → 发 MQ → 标记 SUCCESS。
+     * 事件数据和订单同事务落库，绝不丢。
+     */
+    private void recordOrderEvent(Order order) {
         EventRecord record = new EventRecord();
         record.setOrderNo(order.getOrderNo());
         record.setEventType("ORDER_CREATED");
@@ -229,24 +250,7 @@ public class OrderServiceImpl implements OrderService {
         record.setMaxRetry(3);
         record.setNextRetryTime(LocalDateTime.now());
         eventRecordMapper.insert(record);
-
-        // 2. 尝试发 MQ
-        try {
-            Map<String, Object> payload = objectMapper.readValue(
-                    record.getEventData(), new TypeReference<Map<String, Object>>() {});
-            Message<Map<String, Object>> message = MessageBuilder
-                    .withPayload(payload)
-                    .setHeader("KEYS", order.getOrderNo())
-                    .build();
-            rocketMQTemplate.syncSend("ORDER_TOPIC", message, 3000);
-            // 发送成功 → 标记完成
-            record.setStatus("SUCCESS");
-            eventRecordMapper.updateById(record);
-            log.info("MQ消息发送成功，orderNo={}", order.getOrderNo());
-        } catch (Exception e) {
-            log.error("MQ消息发送失败，orderNo={}, 等待定时补发", order.getOrderNo());
-            // 不更新 status，定时任务会扫描 WAIT 记录重新发送
-        }
+        log.info("订单事件已落库，orderNo={}，等待独立发布器补发", order.getOrderNo());
     }
 
     private OrderVO buildVO(Order order, List<OrderItem> items) {

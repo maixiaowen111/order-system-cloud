@@ -65,7 +65,7 @@ order-system-cloud/
 ├── order-service/          订单服务（下单、支付、取消、购物车）
 │   ├── feign/              OpenFeign 远程调用接口
 │   └── config/
-│       └── FeignConfig.java  Feign 请求拦截器（传递 JWT Token 到下游）
+│       └── FeignConfig.java  服务间鉴权分离（X-Internal-Key 服务凭证 + X-User-Id 用户身份 + X-Trace-Id 链路追踪）
 │   ├── consumer/           RocketMQ 消费者
 │   ├── scheduler/           定时任务（MQ补发 + ACK兜底）
 │   └── validate/            下单责任链校验
@@ -82,7 +82,7 @@ order-system-cloud/
 | `t_cart` | 购物车 | |
 | `t_order` | 订单主表 | |
 | `t_order_item` | 订单详情（快照） | |
-| `t_event_record` | **生产者**本地事件表，保证消息不丢 | ✅ 先落库后发送，事务内写入 |
+| `t_event_record` | **生产者**本地事件表，保证消息不丢（Transactional Outbox） | ✅ 事务内只插 WAIT 记录，独立发布器异步补发 |
 | `t_message` | **消费者**业务结果表，展示给用户 | ✅ 积分/短信/推送记录 |
 | `t_message_process_record` | **消费者**处理标记表，防重复消费 | ✅ msg_id 唯一索引，前置检查 |
 
@@ -97,7 +97,7 @@ order-system-cloud/
 | 数据库 | MySQL 8.0 InnoDB | 订单、商品、用户 |
 | 读写分离 | Dynamic-Datasource + MySQL 主从复制 | 读走从库、写走主库，降低主库读压力 |
 | 缓存 | Redis | 商品缓存、Token 黑名单 |
-| 分布式锁 | Redisson | 库存扣减防超卖 |
+| 分布式锁 | Redisson | 库存扣减 / 恢复一致并发控制（同一把 `lock:product:{id}`） |
 | 消息队列 | RocketMQ | 下单后异步处理积分/短信/推送，削峰解耦 |
 | 监控 | Prometheus + Micrometer | JVM 指标采集，对接 Grafana 可视化 |
 | 认证 | JWT (jjwt 0.12) | 无状态鉴权，跨服务通用 |
@@ -106,7 +106,7 @@ order-system-cloud/
 
 | 问题 | 原因 | 解决 |
 |------|------|------|
-| Feign 调用返回 401 | order→stock 的 HTTP 请求没带 Token，stock 拦截器拦截 | `RequestInterceptor` 自动复制当前请求的 Authorization Header |
+| Feign 调用返回 401 | order→stock 的 HTTP 请求没带凭证，stock 拦截器拦截 | 服务间改用 `X-Internal-Key` 服务凭证鉴权（`FeignConfig` 统一注入，`InternalKeyInterceptor` 校验），不再依赖用户 Token |
 | 公共模块 Bean 启动报错 | `LoginInterceptor` 构造函数强制需要 `RedisTemplate`，stock-service 没引入 Redis | `@Autowired(required = false)` 让依赖可选 |
 | 子模块启动找不到主类 | 父 POM 的 `spring-boot-maven-plugin` 干扰 | 父 POM 改为 `pluginManagement`，子模块各自声明 |
 | 主从复制静默失效，从库查不到数据 | 只配了 `server-id`/`log-bin` 等静态参数，没执行 `CHANGE MASTER` 建立连接，且**不报错** | 补 `init-replication.sh`：主库建复制账号 + 从库 `CHANGE MASTER`/`START SLAVE`，并端到端验证（主库写→从库查） |
@@ -121,15 +121,15 @@ OrderService.create()
       │
       ├── 1. 扣库存、保存订单（核心，同步）
       │
-      └── 2. 写 t_event_record（WAIT状态，与订单同事务）
+      └── 2. 事务内只写 t_event_record（WAIT 状态）——不发 MQ
             │
-            └── 3. 发 MQ ──成功──▶ 标记 SUCCESS
-                   │
-                   └── 失败（Broker挂了）──▶ 不更新状态
-                                               │
-                                    定时任务 EventRetryScheduler
-                                    每 5s 扫描 WAIT 记录 → 补发
-                                    超过 maxRetry → 标记 FAIL（死信）
+            └── 3. 独立发布器 EventRetryScheduler（每 5s 扫一次）
+                   ├── 条件抢占：UPDATE ... SET status='SENDING'
+                   │        WHERE id=? AND status='WAIT'（影响行数=0 → 已被别的实例抢走，跳过）
+                   ├── 抢占成功才发 MQ → 成功 → 标记 SUCCESS
+                   │                 → 失败 → retryCount+1（退避递增）
+                   │                    超过 maxRetry → 标记 FAIL（死信）
+                   └── reclaimStuck：SENDING 且超 10min 的"发送中僵尸" → 回 WAIT 重新补发
 ```
 
 ```
@@ -151,7 +151,7 @@ MQ Consumer (OrderEventConsumer)
             └── 每 30s 扫描 PROCESSING 超 5 分钟的记录 → 告警人工介入
 ```
 
-**三条防线保证消息不丢不重：**
+**三条防线把「丢消息 / 重复消费」压到极低（但不承诺绝对不丢——MQ 与 DB 之间没有分布式事务，端到端可靠性需配合生产环境的 MQ 事务消息、重试告警）：**
 
 | 防线 | 位置 | 机制 | 解决的问题 |
 |------|------|------|-----------|
@@ -160,7 +160,7 @@ MQ Consumer (OrderEventConsumer)
 | 第三道 | `MessageAckScheduler` 定时扫描 | 扫描 PROCESSING 超过 5 分钟的记录并告警 | 业务成功但状态卡住的异常情况（监控兜底） |
 
 **可靠性保证：**
-- **发送端**：先落库后发送，事务内写 `t_event_record`，发失败定时补发（最大重试 3 次，退避间隔递增）
+- **发送端**：事务内只写 `t_event_record`（Outbox），由独立发布器条件抢占后异步发送，发送失败按退避递增重试（最大 3 次）——生产上仍建议接入 MQ 事务消息/半消息机制兜底，本项目用 Outbox 覆盖"业务成功但 MQ 没发出去"的场景
 - **消费端**：`msgId` 前置检查 + 唯一索引双保险，`DuplicateKeyException` 兜底
 - **死信兜底**：超过重试上限标记 FAIL，人工介入排查
 
@@ -259,7 +259,7 @@ spring:
 |----------------------|------------------------|
 | `OrderService.detail()` | `OrderService.create()` / `pay()` / `cancel()` |
 | `OrderService.myOrders()` | `CartService.add()` / `updateQuantity()` / `remove()` |
-| `CartService.myCart()` | 两个定时调度器（先查 WAIT 再更新） |
+| `CartService.myCart()` | 两个定时调度器（条件抢占 WAIT→SENDING，先查再改 + 影响行数闸门） |
 | `MessageService.myMessages()` | MQ 消费者（插入 / 更新） |
 
 `@DS` 注解本身只是个标记，真正干活的是 starter 里的 AOP 切面：方法执行前把数据源 key 塞进 ThreadLocal，`AbstractRoutingDataSource` 据此选连接，执行完清除。

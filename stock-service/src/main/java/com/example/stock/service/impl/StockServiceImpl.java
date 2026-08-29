@@ -54,12 +54,21 @@ public class StockServiceImpl implements StockService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void restore(Long productId, Integer quantity) {
-        Stock stock = stockMapper.selectById(productId);
-        if (stock != null) {
-            stock.setStock(stock.getStock() + quantity);
-            stockMapper.updateById(stock);
-            log.info("库存恢复，productId={}, 恢复={}, 当前={}",
-                    productId, quantity, stock.getStock());
+        // 和扣减拿同一把锁：lock:product:{id}
+        // 没有它，扣减（加锁）和恢复（裸读改写）会互相穿插——
+        // 两个并发取消各自读到的 stock 都是旧值，恢复就少加了一次，库存永久丢失。
+        RLock lock = redissonClient.getLock("lock:product:" + productId);
+        lock.lock();
+        try {
+            Stock stock = stockMapper.selectById(productId);
+            if (stock != null) {
+                stock.setStock(stock.getStock() + quantity);
+                stockMapper.updateById(stock);
+                log.info("库存恢复，productId={}, 恢复={}, 当前={}",
+                        productId, quantity, stock.getStock());
+            }
+        } finally {
+            lock.unlock();
         }
     }
 

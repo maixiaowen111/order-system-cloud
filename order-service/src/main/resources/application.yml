@@ -12,7 +12,7 @@ spring:
         enabled: true
         url-pattern: /druid/*
         login-username: admin
-        login-password: admin123
+        login-password: ${DRUID_ADMIN_PASSWORD:admin123}
       web-stat-filter:
         enabled: true
         url-pattern: /*
@@ -33,7 +33,8 @@ spring:
           driver-class-name: com.mysql.cj.jdbc.Driver
           url: jdbc:mysql://localhost:3306/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
           username: root
-          password: 123456
+          # 密码从环境变量读，本地默认仅开发用，生产必须 export DB_PASSWORD
+          password: ${DB_PASSWORD:123456}
           type: com.alibaba.druid.pool.DruidDataSource
           druid:
             initial-size: 5
@@ -45,7 +46,7 @@ spring:
           driver-class-name: com.mysql.cj.jdbc.Driver
           url: jdbc:mysql://localhost:3307/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
           username: root
-          password: 123456
+          password: ${DB_PASSWORD:123456}
           type: com.alibaba.druid.pool.DruidDataSource
           druid:
             initial-size: 5
@@ -59,6 +60,11 @@ spring:
     nacos:
       discovery:
         server-addr: localhost:8848
+
+# 服务间鉴权凭证：Feign 调用下游（stock-service）时带的 X-Internal-Key，
+# 与库存服务的 internal-api.key 同钥（同一 INTERNAL_API_KEY 环境变量注入）
+internal-api:
+  key: ${INTERNAL_API_KEY:order-system-cloud-internal-key-2026}
 
 mybatis-plus:
   configuration:

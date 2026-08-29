@@ -9,7 +9,8 @@ spring:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://localhost:3306/order_db?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
     username: root
-    password: 123456
+    # 密码从环境变量读，本地默认仅开发用，生产必须 export DB_PASSWORD
+    password: ${DB_PASSWORD:123456}
     druid:
       initial-size: 5
       min-idle: 5
@@ -19,7 +20,7 @@ spring:
         enabled: true
         url-pattern: /druid/*
         login-username: admin
-        login-password: admin123
+        login-password: ${DRUID_ADMIN_PASSWORD:admin123}
       web-stat-filter:
         enabled: true
         url-pattern: /*
@@ -35,6 +36,14 @@ spring:
     nacos:
       discovery:
         server-addr: localhost:8848
+
+# 内部接口鉴权：order-service 的 Feign 带 X-Internal-Key，两边同钥（同一环境变量）
+internal-api:
+  key: ${INTERNAL_API_KEY:order-system-cloud-internal-key-2026}
+
+# Redisson 分布式锁地址（docker 用 REDISSON_ADDRESS 指向 compose 服务名）
+redisson:
+  address: ${REDISSON_ADDRESS:redis://localhost:6379}
 
 mybatis-plus:
   configuration:
