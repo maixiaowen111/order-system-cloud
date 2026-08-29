@@ -4,8 +4,8 @@ server:
 spring:
   application:
     name: product-service
-  profiles:
-    active: dev          # 开发默认；生产部署用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥
+  # 不内置默认 profile：本地开发由 start-all.sh export SPRING_PROFILES_ACTIVE=dev；
+  # 生产用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥（见下方 app.required-env）
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -55,6 +55,7 @@ app:
     secrets:
       DB_PASSWORD: "123456"
       DRUID_ADMIN_PASSWORD: "admin123"
+      JWT_SECRET: "MyOrderSystemSecretKeyForJwtToken2024!!!"
 
 # Prometheus 监控端点
 management:

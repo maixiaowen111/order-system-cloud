@@ -20,8 +20,9 @@ import java.util.function.Function;
  *       secrets:
  *         DB_PASSWORD: "123456"             # 开发默认值，生产绝不能沿用
  *         INTERNAL_API_KEY: "..."           # 同上
- *   dev 环境（默认）跳过校验，本地 docker-compose 不受影响；
- *   生产部署必须 export 这些环境变量，否则启动即失败（fail-fast），绝不带默认密码上线。
+ *   dev 环境跳过校验，本地开发必须显式激活 dev（start-all.sh 已 export SPRING_PROFILES_ACTIVE=dev）；
+ *   未指定任何 profile（含生产忘了配）一律按非 dev 校验——生产部署必须 export 这些环境变量，
+ *   否则启动即失败（fail-fast），绝不带默认密码/固定密钥上线。
  */
 @Data
 @Component
@@ -31,8 +32,9 @@ public class RequiredEnvValidator implements ApplicationRunner {
     /** 环境变量名 → 该变量的开发默认值（非 dev 环境绝不能用的值） */
     private Map<String, String> secrets = new LinkedHashMap<>();
 
-    @Value("${spring.profiles.active:dev}")
-    private String activeProfile = "dev";
+    /** 默认按非 dev 校验：只有显式激活 dev 才跳过，防止生产忘配 profile 时带着默认密钥上线 */
+    @Value("${spring.profiles.active:prod}")
+    private String activeProfile = "prod";
 
     @Override
     public void run(ApplicationArguments args) {

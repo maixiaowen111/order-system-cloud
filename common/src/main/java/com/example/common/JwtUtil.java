@@ -9,7 +9,14 @@ import java.util.Date;
 
 public class JwtUtil {
 
-    private static final String SECRET = "MyOrderSystemSecretKeyForJwtToken2024!!!";
+    /**
+     * JWT 签名密钥：优先读环境变量 JWT_SECRET，未设置时回退到开发默认值。
+     * 生产必须 export JWT_SECRET —— 由 RequiredEnvValidator 在非 dev 启动时强制：
+     * 缺失、空白或等于开发默认值都拒绝启动，绝不带固定密钥上线。
+     * 所有签发/校验方（user 签、order/product 验）同源同钥，换密钥即全链路一致换。
+     */
+    private static final String SECRET = System.getenv().getOrDefault("JWT_SECRET",
+            "MyOrderSystemSecretKeyForJwtToken2024!!!");
     private static final long EXPIRE_MS = 24 * 60 * 60 * 1000;
     private static final SecretKey KEY =
             Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));

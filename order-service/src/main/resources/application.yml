@@ -4,8 +4,8 @@ server:
 spring:
   application:
     name: order-service
-  profiles:
-    active: dev          # 开发默认；生产部署用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥
+  # 不内置默认 profile：本地开发由 start-all.sh export SPRING_PROFILES_ACTIVE=dev；
+  # 生产用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥（见下方 app.required-env）
   # ===================== Dynamic-Datasource 读写分离 =====================
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
@@ -75,6 +75,7 @@ app:
       DB_PASSWORD: "123456"
       DRUID_ADMIN_PASSWORD: "admin123"
       INTERNAL_API_KEY: "order-system-cloud-internal-key-2026"
+      JWT_SECRET: "MyOrderSystemSecretKeyForJwtToken2024!!!"
 
 mybatis-plus:
   configuration:

@@ -6,6 +6,10 @@
 
 mkdir -p logs
 
+# 显式激活 dev 环境：各服务不再内置默认 profile，本地开发一律由这里指定。
+# 生产部署不要用本脚本，改用 SPRING_PROFILES_ACTIVE=prod 并 export 必填密钥（否则 RequiredEnvValidator 启动即失败）
+export SPRING_PROFILES_ACTIVE=dev
+
 # ====== JVM 通用参数说明 ======
 # -Xms256m -Xmx512m     初始堆256M / 最大堆512M（微服务够用，避免浪费内存）
 # -XX:+UseG1GC          使用 G1 垃圾回收器（低延迟，JDK 9+ 默认）

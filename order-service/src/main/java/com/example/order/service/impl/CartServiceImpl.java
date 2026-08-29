@@ -81,14 +81,29 @@ public class CartServiceImpl implements CartService {
 
     @Override
     public void updateQuantity(Long cartId, Integer quantity) {
-        Cart cart = cartMapper.selectById(cartId);
-        if (cart == null) throw new BusinessException(404, "购物车记录不存在");
+        Cart cart = requireOwnedCart(cartId);
         cart.setQuantity(quantity);
         cartMapper.updateById(cart);
     }
 
     @Override
     public void remove(Long cartId) {
+        Cart cart = requireOwnedCart(cartId);
         cartMapper.deleteById(cartId);
+    }
+
+    /**
+     * 购物车归属校验：改/删只能动自己的记录（add/myCart 都按 UserContext 隔离，
+     * 唯独改/删之前直接按 cartId 操作，任何人拿到 id 就能改别人的购物车 → 越权）。
+     */
+    private Cart requireOwnedCart(Long cartId) {
+        Cart cart = cartMapper.selectById(cartId);
+        if (cart == null) throw new BusinessException(404, "购物车记录不存在");
+        Long current = UserContext.getUserId();
+        if (current == null) throw new BusinessException(401, "缺少用户身份");
+        if (!current.equals(cart.getUserId())) {
+            throw new BusinessException(403, "无权访问该购物车记录");
+        }
+        return cart;
     }
 }

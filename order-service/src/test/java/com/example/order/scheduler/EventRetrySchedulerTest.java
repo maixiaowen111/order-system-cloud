@@ -11,12 +11,14 @@ import org.springframework.messaging.Message;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -27,11 +29,17 @@ import static org.mockito.Mockito.when;
  * Outbox 独立发布器（EventRetryScheduler）的条件抢占验证（mock mapper，不碰真库）：
  *   多实例部署时两个调度器可能同时扫到同一条 WAIT 记录，
  *   先 claimForSend（WAIT→SENDING，影响行数做闸门）者发送，另一个跳过 —— 消息绝不重复发送。
- *   发送失败则回滚回 WAIT 按指数退避重试。
+ *   发送失败则回滚回 WAIT 按指数退避重试，超最大重试进死信 FAIL。
  *
- *   按事件类型分发（本次新增）：
+ *   新旧实例互不覆盖（本次加固）：
+ *     成功/失败的状态回写都不再是无条件 updateById，而是带"仍持有发送权"条件的
+ *     markSendSuccess / markSendResult（WHERE id + SENDING + claim_owner）。
+ *     发送期间被回收（reclaimStuck）并被另一实例重新领取的事件，旧实例命中 0 行
+ *     → 不覆盖新实例的状态；新实例自行按自己的节奏补发。
+ *
+ *   按事件类型分发：
  *     · ORDER_CREATED → 发 RocketMQ（syncSend ORDER_TOPIC）
- *     · STOCK_RESTORE → 调 stock-service 恢复库存（Feign 逐项补发，带幂等键）
+ *     · STOCK_RESTORE / STOCK_COMPENSATE → 调 stock-service 恢复库存（Feign 逐项补发，带幂等键）
  *   库存恢复超时/下游不可用 → 退回 WAIT 重试，即使请求实际已生效，幂等键让重试变成无害回放。
  */
 class EventRetrySchedulerTest {
@@ -71,6 +79,11 @@ class EventRetrySchedulerTest {
         return r;
     }
 
+    /** 断言"本实例的 claimOwner"：非空、带 order- 前缀（崩溃后靠它排查） */
+    private static String thisInstanceOwner() {
+        return argThat(owner -> owner != null && owner.startsWith("order-") && owner.length() > 5);
+    }
+
     // ---------- ORDER_CREATED → RocketMQ ----------
 
     @Test
@@ -85,10 +98,10 @@ class EventRetrySchedulerTest {
 
         // 只有抢到的 NO1 发了，NO2 没发
         verify(rocketMQTemplate, times(1)).syncSend(eq("ORDER_TOPIC"), any(Message.class), eq(3000L));
-        // NO1 标记 SUCCESS，NO2 不动
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L) && "SUCCESS".equals(r.getStatus())));
-        verify(eventRecordMapper, never()).updateById(argThat(r -> r.getId().equals(2L)));
+        // NO1 条件标记 SUCCESS（带本实例 owner），NO2 完全不碰
+        verify(eventRecordMapper).markSendSuccess(eq(1L), thisInstanceOwner());
+        verify(eventRecordMapper, never()).markSendSuccess(eq(2L), anyString());
+        verify(eventRecordMapper, never()).updateById(any());
     }
 
     @Test
@@ -101,8 +114,7 @@ class EventRetrySchedulerTest {
 
         // claimForSend 第二参是本实例的 claimOwner：非空、带 order- 前缀，
         // 崩溃后靠它排查"这条 SENDING 是谁发的 / 回收时该不该信"
-        verify(eventRecordMapper).claimForSend(eq(1L), argThat(owner ->
-                owner != null && owner.startsWith("order-") && owner.length() > 5));
+        verify(eventRecordMapper).claimForSend(eq(1L), thisInstanceOwner());
     }
 
     @Test
@@ -126,12 +138,10 @@ class EventRetrySchedulerTest {
 
         scheduler.scanAndRetry();
 
-        // 状态回滚回 WAIT（不是卡在 SENDING），重试次数 +1，下次还能补发
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L)
-                        && "WAIT".equals(r.getStatus())
-                        && r.getRetryCount() == 1
-                        && r.getNextRetryTime() != null));
+        // 条件回写：仍持发送权 → 状态回 WAIT（不是卡在 SENDING）、重试次数 +1、排下次退避时间
+        verify(eventRecordMapper).markSendResult(eq(1L), thisInstanceOwner(),
+                eq("WAIT"), eq(1), argThat(Objects::nonNull), anyString());
+        verify(eventRecordMapper, never()).updateById(any());
     }
 
     @Test
@@ -145,8 +155,51 @@ class EventRetrySchedulerTest {
 
         scheduler.scanAndRetry();
 
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L) && "FAIL".equals(r.getStatus())));
+        // 死信：状态 FAIL、重试次数到 3、不再排下次重试（nextRetryTime=null）
+        verify(eventRecordMapper).markSendResult(eq(1L), thisInstanceOwner(),
+                eq("FAIL"), eq(3), isNull(), anyString());
+    }
+
+    // ---------- 新旧实例互不覆盖（本次加固核心） ----------
+
+    @Test
+    void 旧实例发送成功_发送权已被回收转手_命中0行_不覆盖新实例() {
+        EventRecord record = mqEvent(1L, "NO1");
+        when(eventRecordMapper.selectList(any())).thenReturn(List.of(record));
+        when(eventRecordMapper.claimForSend(eq(1L), anyString())).thenReturn(1);
+        // 发送期间该事件被 reclaimStuck 回收并被另一实例重新领取（SENDING + 新 claim_owner）
+        // → 旧实例的 markSendSuccess 条件更新命中 0 行
+        when(eventRecordMapper.markSendSuccess(eq(1L), anyString())).thenReturn(0);
+
+        scheduler.scanAndRetry();
+
+        // 旧实例不写任何状态：新实例的状态（可能是自己的 SENDING/WAIT）原样保留，
+        // 不会凭空把记录盖成 SUCCESS（另一方已重新领取，会按自己的节奏补发）
+        verify(eventRecordMapper).markSendSuccess(eq(1L), thisInstanceOwner());
+        verify(eventRecordMapper, never()).updateById(any());
+        verify(eventRecordMapper, never()).markSendResult(any(), anyString(), anyString(),
+                any(), any(), anyString());
+    }
+
+    @Test
+    void 旧实例发送失败_发送权已被回收转手_不把失败计数写上新实例() {
+        EventRecord record = mqEvent(1L, "NO1");
+        record.setRetryCount(2);
+        when(eventRecordMapper.selectList(any())).thenReturn(List.of(record));
+        when(eventRecordMapper.claimForSend(eq(1L), anyString())).thenReturn(1);
+        when(rocketMQTemplate.syncSend(eq("ORDER_TOPIC"), any(Message.class), eq(3000L)))
+                .thenThrow(new RuntimeException("broker down"));
+        // 旧实例（本实例）的发送权已被回收 → markSendResult 命中 0 行
+        when(eventRecordMapper.markSendResult(eq(1L), anyString(), anyString(), any(), any(), anyString()))
+                .thenReturn(0);
+
+        scheduler.scanAndRetry();
+
+        // 旧实例的"第 3 次失败 → FAIL"绝不能落到新实例头上：
+        // 新实例已重新领取、从自己的 retry_count 起算，旧实例这轮计数被丢弃
+        verify(eventRecordMapper).markSendResult(eq(1L), thisInstanceOwner(),
+                eq("FAIL"), eq(3), isNull(), anyString());
+        verify(eventRecordMapper, never()).updateById(any());
     }
 
     // ---------- STOCK_RESTORE → Feign 恢复库存 ----------
@@ -172,8 +225,7 @@ class EventRetrySchedulerTest {
                         && ((Number) body.get("quantity")).intValue() == 1));
         // 不是发 MQ 的事件（syncSend 第三参是 long 基本类型，要用 anyLong 而非 any）
         verify(rocketMQTemplate, never()).syncSend(any(), any(Message.class), anyLong());
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L) && "SUCCESS".equals(r.getStatus())));
+        verify(eventRecordMapper).markSendSuccess(eq(1L), thisInstanceOwner());
     }
 
     @Test
@@ -188,10 +240,8 @@ class EventRetrySchedulerTest {
         scheduler.scanAndRetry();
 
         // 退回 WAIT 退避重试，不是卡死 SENDING；库存那边有幂等键，重试=无害回放
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L)
-                        && "WAIT".equals(r.getStatus())
-                        && r.getRetryCount() == 1));
+        verify(eventRecordMapper).markSendResult(eq(1L), thisInstanceOwner(),
+                eq("WAIT"), eq(1), argThat(Objects::nonNull), anyString());
     }
 
     @Test
@@ -202,8 +252,8 @@ class EventRetrySchedulerTest {
 
         scheduler.scanAndRetry();
 
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L) && "WAIT".equals(r.getStatus()) && r.getRetryCount() == 1));
+        verify(eventRecordMapper).markSendResult(eq(1L), thisInstanceOwner(),
+                eq("WAIT"), eq(1), argThat(Objects::nonNull), anyString());
         verify(stockFeignClient, never()).restore(any());
     }
 
@@ -226,7 +276,26 @@ class EventRetrySchedulerTest {
                         && ((Number) body.get("quantity")).intValue() == 2));
         // 不是发 MQ 的事件
         verify(rocketMQTemplate, never()).syncSend(any(), any(Message.class), anyLong());
-        verify(eventRecordMapper).updateById(argThat(r ->
-                r.getId().equals(1L) && "SUCCESS".equals(r.getStatus())));
+        verify(eventRecordMapper).markSendSuccess(eq(1L), thisInstanceOwner());
+    }
+
+    // ---------- 人工重试：死信 FAIL 复位重发 ----------
+
+    @Test
+    void 人工重试_死信FAIL复位WAIT重新进入发送池() {
+        when(eventRecordMapper.requeueFailed(1L)).thenReturn(1);   // 命中，复位成功
+
+        scheduler.requeueFailedEvent(1L);
+
+        verify(eventRecordMapper).requeueFailed(1L);
+    }
+
+    @Test
+    void 人工重试_事件不在FAIL_命中0行_不误伤() {
+        when(eventRecordMapper.requeueFailed(2L)).thenReturn(0);   // 正在发送/已成功的复位 0 行
+
+        scheduler.requeueFailedEvent(2L);
+
+        verify(eventRecordMapper).requeueFailed(2L);
     }
 }

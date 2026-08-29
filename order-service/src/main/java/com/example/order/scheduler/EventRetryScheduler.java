@@ -88,25 +88,52 @@ public class EventRetryScheduler {
                 } else {
                     deliverToMq(record.getOrderNo(), data);           // 其他：发 RocketMQ
                 }
-                record.setStatus("SUCCESS");
-                eventRecordMapper.updateById(record);
-                log.info("[补发] 事件发送成功，id={}, orderNo={}, type={}",
-                        record.getId(), record.getOrderNo(), record.getEventType());
-            } catch (Exception e) {
-                // 发送失败 → 状态回滚回 WAIT，按指数退避排下次重试
-                int retry = record.getRetryCount() + 1;
-                record.setRetryCount(retry);
-                record.setErrorMsg(e.getMessage());
-                if (retry >= record.getMaxRetry()) {
-                    record.setStatus("FAIL");
-                    log.error("[补发] 事件进入死信，id={}, orderNo={}", record.getId(), record.getOrderNo());
+                // 成功标记带"仍持有发送权"条件：发送期间事件被回收（reclaimStuck）并被另一实例
+                // 重新领取的，本实例命中 0 行——绝不覆盖新实例的状态（事件已发成功，对方幂等兜底）
+                int successUpdated = eventRecordMapper.markSendSuccess(record.getId(), claimOwner);
+                if (successUpdated == 0) {
+                    log.warn("[补发] 发送成功但发送权已被回收转手，不覆盖新实例状态，id={}, orderNo={}",
+                            record.getId(), record.getOrderNo());
                 } else {
-                    record.setStatus("WAIT");
-                    record.setNextRetryTime(LocalDateTime.now().plusMinutes(retry * 2L));
-                    log.warn("[补发] 事件重试，id={}, retryCount={}", record.getId(), retry);
+                    log.info("[补发] 事件发送成功，id={}, orderNo={}, type={}",
+                            record.getId(), record.getOrderNo(), record.getEventType());
                 }
-                eventRecordMapper.updateById(record);
+            } catch (Exception e) {
+                // 发送失败 → 回滚回 WAIT 按指数退避重试；超过最大重试进死信 FAIL（告警 + 人工重试）
+                int retry = record.getRetryCount() + 1;
+                String status;
+                LocalDateTime nextRetryTime = null;
+                if (retry >= record.getMaxRetry()) {
+                    status = "FAIL";
+                    log.error("[补发] 事件进入死信，id={}, orderNo={}，请人工介入重试（requeueFailedEvent）",
+                            record.getId(), record.getOrderNo(), e);
+                } else {
+                    status = "WAIT";
+                    nextRetryTime = LocalDateTime.now().plusMinutes(retry * 2L);
+                    log.warn("[补发] 事件重试，id={}, retryCount={}", record.getId(), retry, e);
+                }
+                // 失败标记同样必须仍持有发送权：发送权已被回收转手时，旧实例的失败计数
+                // 绝不能写到新实例头上（新实例可能已重试成功或进了自己的死信节奏）
+                int resultUpdated = eventRecordMapper.markSendResult(record.getId(), claimOwner,
+                        status, retry, nextRetryTime, e.getMessage());
+                if (resultUpdated == 0) {
+                    log.warn("[补发] 发送失败但发送权已被回收转手，不覆盖新实例状态，id={}", record.getId());
+                }
             }
+        }
+    }
+
+    /**
+     * 人工重试入口：把一条死信 FAIL 事件复位回 WAIT 重新进发送池。
+     * 用于"排除了故障原因后手动补发"——自动重试已放弃的事件，靠人兜底而不是永远卡死。
+     * 只复位 FAIL：正在发送/已成功的不会被动。供内部管理端点调用（见 OutboxAdminController）。
+     */
+    public void requeueFailedEvent(Long id) {
+        int updated = eventRecordMapper.requeueFailed(id);
+        if (updated == 0) {
+            log.warn("人工重试失败：事件不存在或不在 FAIL 状态，id={}", id);
+        } else {
+            log.info("人工重试：FAIL 事件已复位 WAIT 重新发送，id={}", id);
         }
     }
 

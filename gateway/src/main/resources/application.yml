@@ -9,10 +9,11 @@ spring:
       discovery:
         server-addr: localhost:8848
     gateway:
+      # 关闭自动发现路由：locator 会给每个注册服务生成 /{serviceId}/** 通路，
+      # 绕过显式路由收窄，把内部接口也暴露到公网。现在只暴露下面显式列出的路由。
       discovery:
         locator:
-          enabled: true           # 自动从 Nacos 发现服务
-          lower-case-service-id: true
+          enabled: false
       routes:
         # 用户服务
         - id: user-service
@@ -39,11 +40,8 @@ spring:
           uri: lb://order-service
           predicates:
             - Path=/api/message/**
-        # 库存服务
-        - id: stock-service
-          uri: lb://stock-service
-          predicates:
-            - Path=/api/stock/**
+        # 库存服务不配公网路由：扣/还库存是 order-service 内部通过 Feign 调用的操作，
+        # 只认 X-Internal-Key（InternalKeyInterceptor），不经过网关、对公网完全不可达。
 
 # Prometheus 监控端点
 management:

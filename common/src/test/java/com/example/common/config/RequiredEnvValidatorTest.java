@@ -69,4 +69,16 @@ class RequiredEnvValidatorTest {
         RequiredEnvValidator v = validator(Map.of(), "prod");
         v.check(name -> null);  // 没配密钥清单的服务不应被拦
     }
+
+    @Test
+    void 未显式指定profile_不跳过校验() {
+        // 各服务 yml 不再内置 dev：忘配 profile 的生产部署绝不能默认按 dev 跳过校验，
+        // 否则会带着开发默认密钥上线。默认（未指定 profile）就按非 dev 严格校验。
+        RequiredEnvValidator v = new RequiredEnvValidator();   // 不 setActiveProfile → 走字段初始值
+        v.setSecrets(Map.of("DB_PASSWORD", "123456"));
+
+        assertThatThrownBy(() -> v.check(name -> null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("DB_PASSWORD");
+    }
 }

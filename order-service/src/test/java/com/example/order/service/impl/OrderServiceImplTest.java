@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -423,5 +424,42 @@ class OrderServiceImplTest {
         service.create(dto);
 
         verify(orderMapper).insert(argThat(o -> "req-123".equals(o.getClientRequestId())));
+    }
+
+    @Test
+    void 并发同幂等键_撞唯一键_补偿已扣库存并上抛_输家不落单() {
+        // 两个同 clientRequestId 请求同时越过预检查（都 selectOne 不到）→ 各自远程扣库存 →
+        // 一个 insert 命中 uk_client_request_id，另一个撞唯一键抛 DuplicateKeyException。
+        // 唯一键是最终闸门：输家整个事务回滚，赢家唯一的订单留下。
+        when(orderMapper.selectOne(any())).thenReturn(null);
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectBatchIds(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any()))
+                .thenThrow(new DuplicateKeyException("Duplicate entry 'req-dup'"));
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+        dto.setClientRequestId("req-dup");
+
+        Throwable t = catchThrowable(() -> service.create(dto));
+
+        // 异常上抛（本地事务回滚，订单不落库），唯一键是最终闸门
+        assertThat(t).isInstanceOf(DuplicateKeyException.class);
+        // 输家自己远程已扣的库存必须补偿还回去——唯一订单是赢家的，绝不能留两份扣减
+        verify(stockFeignClient).restore(argThat(body ->
+                body.get("orderNo") != null
+                        && Long.valueOf(10L).equals(body.get("productId"))
+                        && Integer.valueOf(2).equals(body.get("quantity"))));
+        // 输家没落库：客户端拿同 key 重试时，预检查会命中赢家的订单回放
+        verify(orderMapper, never()).updateById(any());
     }
 }
