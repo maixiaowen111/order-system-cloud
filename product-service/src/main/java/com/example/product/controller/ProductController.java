@@ -52,6 +52,9 @@ public class ProductController {
     @PutMapping("/{id}/status")
     public Result<Void> updateStatus(@PathVariable Long id, @RequestParam Integer status) {
         if (!UserContext.isAdmin()) throw new BusinessException(403, "无权限");
+        if (status == null || (status != 0 && status != 1)) {
+            throw new BusinessException(400, "商品状态只能为 0 或 1");
+        }
         productService.updateStatus(id, status);
         return Result.success();
     }

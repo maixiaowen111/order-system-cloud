@@ -212,4 +212,39 @@ class CartServiceImplTest {
 
         verify(cartMapper).insert(any());
     }
+
+    // ---------- 合并数量上限：已有 + 本次 不能超 999，超了 400 且不写库 ----------
+
+    @Test
+    void 加购_已有900再买200_400_不写库() {
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        Cart exist = cartOf5(1L);
+        exist.setQuantity(900);
+        when(cartMapper.selectOne(any())).thenReturn(exist);
+        UserContext.set(5L, "a", "USER");
+
+        Throwable t = catchThrowable(() -> service.add(dtoOf(10L, 200)));
+
+        assertThat(((BusinessException) t).getCode()).isEqualTo(400);
+        assertThat(((BusinessException) t).getMessage()).contains("999");
+        // 合并超限直接拦下，不写库 → 购物车仍保持 900
+        verify(cartMapper, never()).updateById(any());
+        verify(cartMapper, never()).insert(any());
+    }
+
+    @Test
+    void 加购_合并后恰为999_允许更新() {
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        Cart exist = cartOf5(1L);
+        exist.setQuantity(800);
+        when(cartMapper.selectOne(any())).thenReturn(exist);
+        UserContext.set(5L, "a", "USER");
+
+        service.add(dtoOf(10L, 199));
+
+        verify(cartMapper).updateById(argThat(c -> c.getQuantity() == 999));
+        verify(cartMapper, never()).insert(any());
+    }
 }

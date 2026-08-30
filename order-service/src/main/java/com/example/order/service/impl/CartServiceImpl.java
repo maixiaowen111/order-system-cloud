@@ -47,7 +47,12 @@ public class CartServiceImpl implements CartService {
                .eq(Cart::getProductId, dto.getProductId());
         Cart exist = cartMapper.selectOne(wrapper);
         if (exist != null) {
-            exist.setQuantity(exist.getQuantity() + dto.getQuantity());
+            // 已有，累加数量——但合并后的总数量也要 ≤999，超了直接 400，绝不写库
+            int merged = exist.getQuantity() + dto.getQuantity();
+            if (merged > 999) {
+                throw new BusinessException(400, "购物车商品总数量不能超过 999");
+            }
+            exist.setQuantity(merged);
             cartMapper.updateById(exist);
         } else {
             Cart cart = new Cart();
