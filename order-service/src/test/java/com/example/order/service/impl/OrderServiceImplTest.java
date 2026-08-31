@@ -2,6 +2,7 @@ package com.example.order.service.impl;
 
 import com.example.common.context.UserContext;
 import com.example.common.exception.BusinessException;
+import com.example.common.util.SnowflakeIdGenerator;
 import com.example.order.dto.CreateOrderDTO;
 import com.example.order.entity.Cart;
 import com.example.order.entity.Order;
@@ -79,7 +80,7 @@ class OrderServiceImplTest {
     private OrderServiceImpl serviceWith(ObjectMapper om) {
         return new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
                 stockFeignClient, productFeignClient, eventRecordMapper,
-                om, orderValidateChain, compensationService);
+                om, orderValidateChain, compensationService, new SnowflakeIdGenerator(1));
     }
 
     @AfterEach
@@ -620,7 +621,7 @@ class OrderServiceImplTest {
         h1.setNext(h2).setNext(h3);
         service = new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
                 stockFeignClient, productFeignClient, eventRecordMapper,
-                new ObjectMapper(), h1, compensationService);
+                new ObjectMapper(), h1, compensationService, new SnowflakeIdGenerator(1));
         UserContext.set(5L, "a", "USER");
 
         CreateOrderDTO dto = new CreateOrderDTO();
@@ -652,7 +653,7 @@ class OrderServiceImplTest {
         h1.setNext(h2).setNext(h3);
         service = new OrderServiceImpl(orderMapper, orderItemMapper, cartMapper,
                 stockFeignClient, productFeignClient, eventRecordMapper,
-                new ObjectMapper(), h1, compensationService);
+                new ObjectMapper(), h1, compensationService, new SnowflakeIdGenerator(1));
         UserContext.set(5L, "a", "USER");
 
         CreateOrderDTO dto = new CreateOrderDTO();
@@ -818,5 +819,39 @@ class OrderServiceImplTest {
         assertThat(vo.getOrderNo()).isEqualTo("NO1");
         verify(stockFeignClient, never()).deduct(any());
         verify(orderMapper, never()).insert(any());
+    }
+
+    @Test
+    void 正常下单_订单号是带基因的雪花号_可反推分片() {
+        Cart cart = new Cart();
+        cart.setId(1L);
+        cart.setUserId(5L);
+        cart.setProductId(10L);
+        cart.setQuantity(2);
+        when(cartMapper.selectList(any())).thenReturn(List.of(cart));
+        when(productFeignClient.detail(10L))
+                .thenReturn(Map.of("data", Map.of("name", "手机", "price", "8999.00")));
+        when(stockFeignClient.deduct(any()))
+                .thenReturn(Map.of("data", Map.of("price", new BigDecimal("8999.00"))));
+        when(orderMapper.insert(any())).thenReturn(1);
+        UserContext.set(5L, "a", "USER");
+
+        CreateOrderDTO dto = new CreateOrderDTO();
+        dto.setCartIds(List.of(1L));
+
+        service.create(dto);
+
+        // 订单号 = 雪花 + 基因：纯数字，低 8 位是 userId(5) 推导的分片号（5 & 0xFF = 5）。
+        // 拿到单号反推分片直接路由，将来分库分表不用广播查询。
+        verify(orderMapper).insert(argThat(o -> {
+            String no = o.getOrderNo();
+            try {
+                return no != null
+                        && no.matches("\\d{1,19}")
+                        && SnowflakeIdGenerator.shardOf(Long.parseLong(no)) == 5L % SnowflakeIdGenerator.SHARD_COUNT;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }));
     }
 }

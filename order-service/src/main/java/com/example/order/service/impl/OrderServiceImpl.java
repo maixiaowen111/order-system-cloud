@@ -4,6 +4,7 @@ import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.example.common.context.UserContext;
 import com.example.common.exception.BusinessException;
+import com.example.common.util.SnowflakeIdGenerator;
 import com.example.order.dto.CreateOrderDTO;
 import com.example.order.entity.Order;
 import com.example.order.entity.OrderItem;
@@ -28,7 +29,6 @@ import org.springframework.util.CollectionUtils;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -73,6 +73,7 @@ public class OrderServiceImpl implements OrderService {
     private final ObjectMapper objectMapper;
     private final OrderValidateHandler orderValidateChain;
     private final CompensationService compensationService;
+    private final SnowflakeIdGenerator snowflakeIdGenerator;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -119,7 +120,7 @@ public class OrderServiceImpl implements OrderService {
         }
 
         // 订单号提前生成：它是扣库存幂等键的一部分（orderNo+productId+operation）
-        String orderNo = generateOrderNo();
+        String orderNo = generateOrderNo(userId);
 
         BigDecimal totalAmount = BigDecimal.ZERO;
         List<OrderItem> orderItems = new ArrayList<>();
@@ -349,9 +350,14 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
-    private String generateOrderNo() {
-        return LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-                + UUID.randomUUID().toString().substring(0, 6);
+    /**
+     * 订单号：雪花算法 + 基因法。
+     * 之前是「时间戳(14) + UUID 前 6 位」——无序随机，B+Tree 插入频繁页分裂；换成雪花号后
+     * 趋势递增、全局唯一、分布式下安全；低 8 位嵌入 userId 推导的分片号（基因法），
+     * 将来分库分表后拿到订单号 & 0xFF 即可算出分片，按单号查单直接路由、不广播。
+     */
+    private String generateOrderNo(Long userId) {
+        return Long.toString(snowflakeIdGenerator.nextId(userId));
     }
 
     /**
